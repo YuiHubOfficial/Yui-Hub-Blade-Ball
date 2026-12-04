@@ -1,5 +1,5 @@
 -- Yui Hub (Blade Ball)
--- Clean standalone build: zero Spotify, zero Base64/embedded assets, zero external brand dependencies.
+-- Stealth standalone build: zero VirtualInputManager, zero startup hooks, zero ball tampering, zero Spotify/Base64.
 
 local cloneref = (type(cloneref) == "function" and cloneref) or function(obj) return obj end
 local getgenv = (type(getgenv) == "function" and getgenv) or function() return _G end
@@ -13,11 +13,6 @@ local Stats             = cloneref(game:GetService("Stats"))
 local Debris            = cloneref(game:GetService("Debris"))
 local HttpService       = cloneref(game:GetService("HttpService"))
 local Workspace         = cloneref(game:GetService("Workspace"))
-
-local VirtualInputManager = nil
-pcall(function()
-    VirtualInputManager = cloneref(game:GetService("VirtualInputManager"))
-end)
 
 local CoreGui = nil
 pcall(function()
@@ -129,25 +124,76 @@ local function safeConnect(getter, callback)
     return nil
 end
 
+local _cachedBlockButton = nil
+local _inputWarned = false
+
+local function getHudParryButton()
+    if _cachedBlockButton and _cachedBlockButton.Parent then
+        return _cachedBlockButton
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local hotbar = pg:FindFirstChild("Hotbar")
+    if not hotbar then return nil end
+    local block = hotbar:FindFirstChild("Block")
+    if block then
+        if block:IsA("GuiButton") then
+            _cachedBlockButton = block
+            return block
+        end
+        local btn = block:FindFirstChildWhichIsA("GuiButton", true)
+        if btn then
+            _cachedBlockButton = btn
+            return btn
+        end
+    end
+    return nil
+end
+
+-- Zero-VirtualInputManager input trigger:
+-- Uses OS-level keypress/mouse1 on PC, or HUD button firesignal on mobile/executors without OS input.
 local function sendParryKeypress()
-    if VirtualInputManager then
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-            task.defer(function()
-                pcall(function()
-                    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-                end)
+    local holdTime = 0.024 + (math.random() * 0.022)
+
+    if type(keypress) == "function" and type(keyrelease) == "function" then
+        local ok = pcall(function()
+            keypress(0x46) -- F key
+            task.delay(holdTime, function()
+                pcall(keyrelease, 0x46)
             end)
         end)
-        return true
+        if ok then return true end
     end
-    if type(keypress) == "function" and type(keyrelease) == "function" then
-        pcall(function()
-            keypress(0x46)
-            task.defer(function() pcall(keyrelease, 0x46) end)
+
+    if type(mouse1press) == "function" and type(mouse1release) == "function" then
+        local ok = pcall(function()
+            mouse1press()
+            task.delay(holdTime, function()
+                pcall(mouse1release)
+            end)
         end)
-        return true
+        if ok then return true end
     end
+
+    if type(mouse1click) == "function" then
+        local ok = pcall(mouse1click)
+        if ok then return true end
+    end
+
+    if type(firesignal) == "function" then
+        local btn = getHudParryButton()
+        if btn then
+            local ok = pcall(function()
+                firesignal(btn.MouseButton1Down)
+                task.delay(holdTime, function()
+                    pcall(firesignal, btn.MouseButton1Up)
+                    pcall(firesignal, btn.Activated)
+                end)
+            end)
+            if ok then return true end
+        end
+    end
+
     return false
 end
 
@@ -331,13 +377,61 @@ task.spawn(function()
 end)  
   
 
+
 local _token = nil
 local _tokenFound = false
 local _reverted = {}
 local _captured = nil
 local _capturedRemote = nil
 local _capturedArgs = nil
-local _hooksInstalled = false
+local _capturedEventSampleType = nil
+local _capturedAimSampleType = nil
+local _remoteModeInitialized = false
+local _setUiStatus = nil
+
+local function _isSuspiciousRemote(remote)
+    if typeof(remote) ~= "Instance" then return true end
+    local name = tostring(remote.Name or ""):lower()
+    local okFull, fullName = pcall(function() return remote:GetFullName() end)
+    local path = (okFull and tostring(fullName) or name):lower()
+    for _, kw in ipairs({"bac", "ban", "kick", "cheat", "detect", "report", "sanity", "security", "verify", "anticheat", "flag", "telemetry"}) do
+        if name:find(kw, 1, true) or path:find(kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function _is_valid(remote, args)
+    if _isSuspiciousRemote(remote) then return false end
+    if type(args) ~= "table" or #args < 7 then return false end
+    if typeof(args[5]) ~= "CFrame" then return false end
+    if type(args[6]) ~= "table" then return false end
+    if type(args[7]) ~= "table" and typeof(args[7]) ~= "Vector2" then return false end
+    return true
+end
+
+local function _recordCapturedRemote(remote, args)
+    if _capturedRemote then return end
+    if _is_valid(remote, args) and not _reverted[remote] then
+        _reverted[remote] = args
+        _captured = { remote = remote, args = args }
+        _capturedRemote = remote
+        _capturedArgs = args
+
+        -- Inspect real captured schema types so outgoing packets match the live build exactly
+        for _, sampleVal in pairs(args[6]) do
+            _capturedEventSampleType = typeof(sampleVal)
+            break
+        end
+        _capturedAimSampleType = typeof(args[7])
+
+        if type(_setUiStatus) == "function" then
+            pcall(_setUiStatus, "REMOTE READY")
+        end
+        Notify("Yui Hub", "Remote mode ready", 2)
+    end
+end
 
 local function scanParryToken()
     if _tokenFound then return true end
@@ -345,53 +439,40 @@ local function scanParryToken()
     local getUpvals = (debug and debug.getupvalues) or getupvalues
     if type(getUpvals) ~= "function" then return false end
 
-    local function scanList(gcList)
-        if type(gcList) ~= "table" then return false end
-        for _, fn in pairs(gcList) do
-            if type(fn) ~= "function" then continue end
-            if type(islclosure) == "function" then
-                local okL, isL = pcall(islclosure, fn)
-                if not okL or not isL then continue end
-            end
+    local okGc, gcList = pcall(getgc, false)
+    if not okGc or type(gcList) ~= "table" then return false end
 
-            local okSrc, src = pcall(debug.info, fn, "s")
-            if not okSrc or type(src) ~= "string" or not src:find("PRY", 1, true) then
-                continue
-            end
+    for _, fn in pairs(gcList) do
+        if type(fn) ~= "function" then continue end
+        if type(islclosure) == "function" then
+            local okL, isL = pcall(islclosure, fn)
+            if not okL or not isL then continue end
+        end
 
-            local okUp, upvals = pcall(getUpvals, fn)
-            if okUp and type(upvals) == "table" then
-                for _, value in pairs(upvals) do
-                    if type(value) == "function" then
-                        _token = value
-                        _tokenFound = true
-                        return true
-                    end
+        local okSrc, src = pcall(debug.info, fn, "s")
+        if not okSrc or type(src) ~= "string" or not src:find("PRY", 1, true) then
+            continue
+        end
+
+        local okUp, upvals = pcall(getUpvals, fn)
+        if okUp and type(upvals) == "table" then
+            for _, value in pairs(upvals) do
+                if type(value) == "function" then
+                    _token = value
+                    _tokenFound = true
+                    return true
                 end
             end
         end
-        return false
-    end
-
-    local okGc, gcList = pcall(getgc, true)
-    if okGc and scanList(gcList) then
-        return true
-    end
-    local okGc2, gcList2 = pcall(getgc, false)
-    if okGc2 and scanList(gcList2) then
-        return true
     end
     return false
 end
 
 local function _tokenize(_remote_uid)
-    if type(_token) ~= "function" then
-        scanParryToken()
-    end
-    if type(_token) ~= "function" then return "" end
+    if type(_token) ~= "function" then return nil end
     local nowStr = tostring(math.floor(Workspace:GetServerTimeNow() * 100))
     local ok, key = pcall(_token, _remote_uid, "TIME")
-    if not ok or type(key) ~= "string" or #key == 0 then return "" end
+    if not ok or type(key) ~= "string" or #key == 0 then return nil end
     local characters = table.create(#nowStr)
     for index = 1, #nowStr do
         characters[index] = string.char(bit32.bxor(
@@ -399,37 +480,25 @@ local function _tokenize(_remote_uid)
             string.byte(key, (index - 1) % #key + 1)
         ))
     end
-    return table.concat(characters)
+    local out = table.concat(characters)
+    if #out == 0 then return nil end
+    return out
 end
 
-local function _is_valid(args)
-    return type(args) == "table" and #args >= 8
-end
-
-local function _recordCapturedRemote(remote, args)
-    if _is_valid(args) and not _reverted[remote] then
-        _reverted[remote] = args
-        _captured = { remote = remote, args = args }
-        _capturedRemote = remote
-        _capturedArgs = args
-    end
-end
-
-local function installRemoteCaptureHooks()
-    if _hooksInstalled then return end
-    _hooksInstalled = true
+-- Opt-in only: installs a single minimal __namecall observer ONLY when user switches to Remote mode
+local function enableRemoteParryMode()
+    if _remoteModeInitialized then return end
+    _remoteModeInitialized = true
 
     local instanceIsA = game.IsA
     local wrap = (type(newcclosure) == "function" and newcclosure) or function(fn) return fn end
     local isCaller = (type(checkcaller) == "function" and checkcaller) or function() return false end
 
-    -- Safe __namecall hook via hookmetamethod (never touches global game.__index)
-    local namecallHooked = false
     if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
-        local ok = pcall(function()
+        pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-                if not isCaller() then
+                if not _capturedRemote and not isCaller() then
                     local method = getnamecallmethod()
                     if method == "FireServer" or method == "InvokeServer" then
                         local expectedClass = (method == "FireServer") and "RemoteEvent" or "RemoteFunction"
@@ -442,119 +511,107 @@ local function installRemoteCaptureHooks()
                 return oldNamecall(self, ...)
             end))
         end)
-        namecallHooked = ok == true
     end
 
-    -- Direct RemoteEvent.FireServer / RemoteFunction.InvokeServer hook via hookfunction
-    local hookFn = (type(hookfunction) == "function" and hookfunction) or (type(hookfunc) == "function" and hookfunc) or nil
-    if hookFn then
-        pcall(function()
-            local dummyRE = Instance.new("RemoteEvent")
-            local oldFire
-            oldFire = hookFn(dummyRE.FireServer, wrap(function(self, ...)
-                if not isCaller() then
-                    local okClass, isRE = pcall(instanceIsA, self, "RemoteEvent")
-                    if okClass and isRE then
-                        pcall(_recordCapturedRemote, self, { ... })
-                    end
+    task.spawn(function()
+        for _ = 1, 10 do
+            if _tokenFound then break end
+            if scanParryToken() then
+                if type(_setUiStatus) == "function" and _capturedRemote then
+                    pcall(_setUiStatus, "REMOTE READY")
                 end
-                return oldFire(self, ...)
-            end))
-            dummyRE:Destroy()
-        end)
-        pcall(function()
-            local dummyRF = Instance.new("RemoteFunction")
-            local oldInvoke
-            oldInvoke = hookFn(dummyRF.InvokeServer, wrap(function(self, ...)
-                if not isCaller() then
-                    local okClass, isRF = pcall(instanceIsA, self, "RemoteFunction")
-                    if okClass and isRF then
-                        pcall(_recordCapturedRemote, self, { ... })
-                    end
-                end
-                return oldInvoke(self, ...)
-            end))
-            dummyRF:Destroy()
-        end)
-    elseif not namecallHooked and type(getrawmetatable) == "function" and type(setreadonly) == "function" and type(getnamecallmethod) == "function" then
-        pcall(function()
-            local meta = getrawmetatable(game)
-            if type(meta) ~= "table" or type(meta.__namecall) ~= "function" then return end
-            setreadonly(meta, false)
-            local oldNamecall = meta.__namecall
-            meta.__namecall = wrap(function(self, ...)
-                if not isCaller() then
-                    local method = getnamecallmethod()
-                    if method == "FireServer" or method == "InvokeServer" then
-                        local expectedClass = (method == "FireServer") and "RemoteEvent" or "RemoteFunction"
-                        local okClass, isRemote = pcall(instanceIsA, self, expectedClass)
-                        if okClass and isRemote then
-                            pcall(_recordCapturedRemote, self, { ... })
-                        end
-                    end
-                end
-                return oldNamecall(self, ...)
-            end)
-            setreadonly(meta, true)
-        end)
-    end
+                break
+            end
+            task.wait(2.5)
+        end
+    end)
 end
 
-local function fireParryRemote(curveCF)  
-    if not _capturedRemote or not _capturedArgs then  
-        return false  
-    end  
-  
+local function isFiniteCFrame(cf)
+    if typeof(cf) ~= "CFrame" then return false end
+    local comps = { cf:GetComponents() }
+    for i = 1, #comps do
+        local v = comps[i]
+        if v ~= v or v == math.huge or v == -math.huge then
+            return false
+        end
+    end
+    return true
+end
+
+local function fireParryRemote(curveCF)
+    if not _capturedRemote or not _capturedArgs or not _tokenFound then
+        return false
+    end
+
+    local tokenized = _tokenize(_capturedArgs[2])
+    if not tokenized or tokenized == "" then
+        return false
+    end
+
     local cam = Workspace.CurrentCamera
     if not cam then return false end
     local is_mobile = System.__properties.__is_mobile
-    local aim_target  
-  
-    if is_mobile then  
-        local vp = cam.ViewportSize  
-        aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-    else  
-        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)  
-        if ok and mouse then  
-            aim_target = {math.floor(mouse.X), math.floor(mouse.Y)}  
-        else  
-            local vp = cam.ViewportSize  
-            aim_target = {math.floor(vp.X / 2), math.floor(vp.Y / 2)}  
-        end  
-    end  
-  
-    local event_data = {}  
+    local aimX, aimY
+
+    if is_mobile then
+        local vp = cam.ViewportSize
+        aimX, aimY = math.floor(vp.X / 2), math.floor(vp.Y / 2)
+    else
+        local ok, mouse = pcall(function() return UserInputService:GetMouseLocation() end)
+        if ok and mouse then
+            aimX, aimY = math.floor(mouse.X), math.floor(mouse.Y)
+        else
+            local vp = cam.ViewportSize
+            aimX, aimY = math.floor(vp.X / 2), math.floor(vp.Y / 2)
+        end
+    end
+
+    local aim_target = (_capturedAimSampleType == "Vector2")
+        and Vector2.new(aimX, aimY)
+        or { aimX, aimY }
+
+    local event_data = {}
     local aliveFolder = getAliveFolder()
     if aliveFolder then
-        for _, entity in pairs(aliveFolder:GetChildren()) do  
-            if entity.PrimaryPart then  
-                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)  
-                if ok then event_data[entity.Name] = sp end  
-            end  
-        end  
-    end  
-  
-    local packet = {  
-        _capturedArgs[1],  
-        _capturedArgs[2],  
-        _tokenize(_capturedArgs[2]),  
-        0.5,  
-        curveCF or cam.CFrame,  
-        event_data,  
-        aim_target,  
-        false  
-    }  
-  
-    pcall(function()  
-        if _capturedRemote:IsA('RemoteEvent') then  
-            _capturedRemote:FireServer(unpack(packet))  
-        elseif _capturedRemote:IsA('RemoteFunction') then  
-            _capturedRemote:InvokeServer(unpack(packet))  
-        end  
-    end)  
-    return true  
-end  
-  
+        for _, entity in pairs(aliveFolder:GetChildren()) do
+            if entity.PrimaryPart then
+                local ok, sp = pcall(function() return cam:WorldToScreenPoint(entity.PrimaryPart.Position) end)
+                if ok and sp then
+                    if _capturedEventSampleType == "Vector2" then
+                        event_data[entity.Name] = Vector2.new(sp.X, sp.Y)
+                    elseif _capturedEventSampleType == "table" then
+                        event_data[entity.Name] = { sp.X, sp.Y }
+                    else
+                        event_data[entity.Name] = sp
+                    end
+                end
+            end
+        end
+    end
+
+    local safeCF = (curveCF and isFiniteCFrame(curveCF)) and curveCF or cam.CFrame
+    local packet = {
+        _capturedArgs[1],
+        _capturedArgs[2],
+        tokenized,
+        _capturedArgs[4] or 0.5,
+        safeCF,
+        event_data,
+        aim_target,
+        false
+    }
+
+    local okFire = pcall(function()
+        if _capturedRemote:IsA("RemoteEvent") then
+            _capturedRemote:FireServer(unpack(packet))
+        elseif _capturedRemote:IsA("RemoteFunction") then
+            _capturedRemote:InvokeServer(unpack(packet))
+        end
+    end)
+    return okFire == true
+end
+
 System.animation = {}  
   
 local SwordAPI = nil
@@ -653,21 +710,30 @@ function System.animation.play_grab_parry()
     GrabParryPlay(Grab_Parry)  
 end  
   
-System.ball = {}  
-function System.ball.get()  
-    local balls=Workspace:FindFirstChild('Balls'); if not balls then return nil end  
-    for _,ball in pairs(balls:GetChildren()) do  
-        if ball:GetAttribute('realBall') then ball.CanCollide=false; return ball end  
-    end; return nil  
-end  
-function System.ball.get_all()  
-    local balls_table={}; local balls=Workspace:FindFirstChild('Balls')  
-    if not balls then return balls_table end  
-    for _,ball in pairs(balls:GetChildren()) do  
-        if ball:GetAttribute('realBall') then ball.CanCollide=false; table.insert(balls_table,ball) end  
-    end; return balls_table  
-end  
-  
+System.ball = {}
+function System.ball.get()
+    local balls = Workspace:FindFirstChild("Balls")
+    if not balls then return nil end
+    for _, ball in pairs(balls:GetChildren()) do
+        if ball:GetAttribute("realBall") then
+            return ball
+        end
+    end
+    return nil
+end
+
+function System.ball.get_all()
+    local balls_table = {}
+    local balls = Workspace:FindFirstChild("Balls")
+    if not balls then return balls_table end
+    for _, ball in pairs(balls:GetChildren()) do
+        if ball:GetAttribute("realBall") then
+            table.insert(balls_table, ball)
+        end
+    end
+    return balls_table
+end
+
 System.player = {}  
 local Closest_Entity=nil; local last_closest_check=0  
 function System.player.get_closest()  
@@ -690,118 +756,151 @@ local CURVE_NAMES = {"Camera","Random","Accelerated","Backwards","Slow","High","
 local Selected_Parry_Type = "Camera"  
 local CurveType = "Camera"  
   
-System.curve = {}  
-function System.curve.get_cframe()  
+System.curve = {}
+function System.curve.get_cframe()
     local Camera = Workspace.CurrentCamera
     if not Camera then return CFrame.new() end
     local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    local root_pos = root and root.Position or Camera.CFrame.Position  
-  
-    local targetPart  
-    do  
-        local bestDist = math.huge  
-        local mouseLoc = not System.__properties.__is_mobile and UserInputService:GetMouseLocation() or nil  
+    local root_pos = root and root.Position or Camera.CFrame.Position
+
+    local targetPart
+    do
+        local bestDist = math.huge
+        local mouseLoc = not System.__properties.__is_mobile and UserInputService:GetMouseLocation() or nil
         local aliveFolder = getAliveFolder()
-    if aliveFolder then
-            for _, v in pairs(aliveFolder:GetChildren()) do  
-                if v ~= LocalPlayer.Character and v.PrimaryPart then  
-                    local screenPos, onScreen = Camera:WorldToScreenPoint(v.PrimaryPart.Position)  
-                    if onScreen then  
-                        local dist  
-                        if mouseLoc then  
-                            dist = (Vector2.new(screenPos.X, screenPos.Y) - mouseLoc).Magnitude  
-                        else  
-                            local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)  
-                            dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude  
-                        end  
-                        if dist < bestDist then bestDist = dist; targetPart = v.PrimaryPart end  
-                    end  
-                end  
-            end  
-        end  
-    end  
-    local target_pos = targetPart and targetPart.Position or (root_pos + Camera.CFrame.LookVector * 100)  
-  
-    local Parry_Type = Selected_Parry_Type  
-    local cf  
-  
-    if Parry_Type == "Camera" then  
-        cf = Camera.CFrame  
-    elseif Parry_Type == "Random" then  
-        local direction = (target_pos - root_pos).Unit  
-        local random_offset  
-        local attempts = 0  
-        repeat  
-            random_offset = Vector3.new(math.random(-4000,4000), math.random(-4000,4000), math.random(-4000,4000))  
-            local curve_dir = (target_pos + random_offset - root_pos).Unit  
-            local dot = direction:Dot(curve_dir)  
-            attempts = attempts + 1  
-        until dot < 0.95 or attempts > 10  
-        cf = CFrame.new(root_pos, target_pos + random_offset)  
-    elseif Parry_Type == "Accelerated" then  
-        cf = CFrame.new(root_pos, target_pos + Vector3.new(0, 5, 0))  
-    elseif Parry_Type == "Backwards" then  
-        local direction = (root_pos - target_pos).Unit  
-        local backwards_pos = root_pos + direction * 10000 + Vector3.new(0, 1000, 0)  
-        cf = CFrame.new(Camera.CFrame.Position, backwards_pos)  
-    elseif Parry_Type == "Slow" then  
-        cf = CFrame.new(root_pos, target_pos + Vector3.new(0, -9e18, 0))  
-    elseif Parry_Type == "High" then  
-        cf = CFrame.new(root_pos, target_pos + Vector3.new(0, 9e18, 0))  
-    elseif Parry_Type == "Normal" then  
-        cf = CFrame.new(root_pos, root_pos + (root and root.CFrame.LookVector or Camera.CFrame.LookVector))  
-    elseif Parry_Type == "Speed" then  
-        cf = CFrame.new(Camera.CFrame.Position, Camera.CFrame.Position + Camera.CFrame.UpVector * 5)  
-    elseif Parry_Type == "Down" then  
-        cf = CFrame.new(Camera.CFrame.Position, Camera.CFrame.Position + Camera.CFrame.UpVector * -9e9)  
-    elseif Parry_Type == "Left" then  
-        cf = CFrame.new(Camera.CFrame.Position, Camera.CFrame.Position - Camera.CFrame.RightVector * 9e9)  
-    elseif Parry_Type == "Right" then  
-        cf = CFrame.new(Camera.CFrame.Position, Camera.CFrame.Position + Camera.CFrame.RightVector * 9e9)  
-    else  
-        cf = Camera.CFrame  
-    end  
-  
-    return cf  
-end  
-  
+        if aliveFolder then
+            for _, v in pairs(aliveFolder:GetChildren()) do
+                if v ~= LocalPlayer.Character and v.PrimaryPart then
+                    local screenPos, onScreen = Camera:WorldToScreenPoint(v.PrimaryPart.Position)
+                    if onScreen then
+                        local dist
+                        if mouseLoc then
+                            dist = (Vector2.new(screenPos.X, screenPos.Y) - mouseLoc).Magnitude
+                        else
+                            local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+                            dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                        end
+                        if dist < bestDist then bestDist = dist; targetPart = v.PrimaryPart end
+                    end
+                end
+            end
+        end
+    end
+    local target_pos = targetPart and targetPart.Position or (root_pos + Camera.CFrame.LookVector * 100)
+
+    local Parry_Type = Selected_Parry_Type
+    local cf
+
+    if Parry_Type == "Camera" then
+        cf = Camera.CFrame
+    elseif Parry_Type == "Random" then
+        local delta = target_pos - root_pos
+        local direction = delta.Magnitude > 1e-3 and delta.Unit or Camera.CFrame.LookVector
+        local random_offset = Vector3.new(0, 50, 0)
+        local attempts = 0
+        repeat
+            random_offset = Vector3.new(math.random(-400, 400), math.random(-200, 400), math.random(-400, 400))
+            local curve_vec = (target_pos + random_offset - root_pos)
+            local dot = curve_vec.Magnitude > 1e-3 and direction:Dot(curve_vec.Unit) or 0
+            attempts = attempts + 1
+        until dot < 0.95 or attempts > 10
+        cf = CFrame.lookAt(root_pos, target_pos + random_offset)
+    elseif Parry_Type == "Accelerated" then
+        cf = CFrame.lookAt(root_pos, target_pos + Vector3.new(0, 5, 0))
+    elseif Parry_Type == "Backwards" then
+        local delta = root_pos - target_pos
+        local direction = delta.Magnitude > 1e-3 and delta.Unit or -Camera.CFrame.LookVector
+        local backwards_pos = Camera.CFrame.Position + direction * 1000 + Vector3.new(0, 120, 0)
+        cf = CFrame.lookAt(Camera.CFrame.Position, backwards_pos)
+    elseif Parry_Type == "Slow" then
+        cf = CFrame.lookAt(root_pos, target_pos + Vector3.new(0, -1000, 0))
+    elseif Parry_Type == "High" then
+        cf = CFrame.lookAt(root_pos, target_pos + Vector3.new(0, 1000, 0))
+    elseif Parry_Type == "Normal" then
+        cf = CFrame.lookAt(root_pos, root_pos + (root and root.CFrame.LookVector or Camera.CFrame.LookVector) * 100)
+    elseif Parry_Type == "Speed" then
+        cf = CFrame.lookAt(Camera.CFrame.Position, Camera.CFrame.Position + Camera.CFrame.UpVector * 100 + Camera.CFrame.LookVector * 50)
+    elseif Parry_Type == "Down" then
+        cf = CFrame.lookAt(Camera.CFrame.Position, Camera.CFrame.Position - Camera.CFrame.UpVector * 1000 + Camera.CFrame.LookVector * 10)
+    elseif Parry_Type == "Left" then
+        cf = CFrame.lookAt(Camera.CFrame.Position, Camera.CFrame.Position - Camera.CFrame.RightVector * 1000)
+    elseif Parry_Type == "Right" then
+        cf = CFrame.lookAt(Camera.CFrame.Position, Camera.CFrame.Position + Camera.CFrame.RightVector * 1000)
+    else
+        cf = Camera.CFrame
+    end
+
+    if not isFiniteCFrame(cf) then
+        return Camera.CFrame
+    end
+    return cf
+end
+
+local _lastParryExecClock = 0
+
 System.parry = {}
-function System.parry.execute()
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end
+function System.parry.execute(minInterval)
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return false end
+    local now = os.clock()
+    local interval = minInterval or 0.045
+    if (now - _lastParryExecClock) < interval then return false end
+    _lastParryExecClock = now
+
+    local mode = getgenv().AutoParryMode or "Keypress"
     local fired = false
-    if _capturedRemote and _capturedArgs and _tokenFound then
+    if mode == "Remote" and _capturedRemote and _capturedArgs and _tokenFound then
         fired = fireParryRemote(System.curve.get_cframe())
     end
     if not fired then
-        sendParryKeypress()
+        fired = sendParryKeypress()
+        if not fired and not _inputWarned then
+            _inputWarned = true
+            Notify("Yui Hub", "Executor lacks keypress/firesignal; switch Parry Mode to Remote.", 5)
+        end
     end
-    if System.__properties.__parries > 10000 then return end
+
+    if not fired then return false end
     System.__properties.__parries = System.__properties.__parries + 1
     task.delay(0.5, function()
         if System.__properties.__parries > 0 then
             System.__properties.__parries = System.__properties.__parries - 1
         end
     end)
+    return true
 end
 
-function System.parry.keypress()
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end
-    if not sendParryKeypress() then
-        fireParryRemote(System.curve.get_cframe())
+function System.parry.keypress(minInterval)
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return false end
+    local now = os.clock()
+    local interval = minInterval or 0.045
+    if (now - _lastParryExecClock) < interval then return false end
+    _lastParryExecClock = now
+
+    local fired = sendParryKeypress()
+    if not fired and not _inputWarned then
+        _inputWarned = true
+        Notify("Yui Hub", "Executor lacks keypress/firesignal; switch Parry Mode to Remote.", 5)
     end
-    if System.__properties.__parries > 10000 then return end
+    if not fired then return false end
+
     System.__properties.__parries = System.__properties.__parries + 1
     task.delay(0.5, function()
         if System.__properties.__parries > 0 then
             System.__properties.__parries = System.__properties.__parries - 1
         end
     end)
+    return true
 end
 
-function System.parry.execute_action()
-    System.animation.play_grab_parry()
-    System.parry.execute()
+function System.parry.execute_action(minInterval)
+    if getgenv().AutoParryMode == "Remote" then
+        System.animation.play_grab_parry()
+        return System.parry.execute(minInterval)
+    else
+        return System.parry.keypress(minInterval)
+    end
 end
+
 local function linear_predict(a,b,t) return a+(b-a)*t end  
   
 System.detection = {  
@@ -1003,8 +1102,8 @@ end, function(_, root)
     local vel = ball.AssemblyLinearVelocity
     local dot = vel.Magnitude > 0 and direction:Dot(vel.Unit) or 0
     local curve_detected = System.detection.is_curved()
-    if target_distance < 15 and distance < 15 and dot > -0.25 then
-        if curve_detected then System.parry.execute_action() end
+    if System.__properties.__autoparry_enabled and target_distance < 15 and distance < 15 and dot > -0.25 then
+        if curve_detected then System.parry.execute_action(0.085) end
     end
     if System.__properties.__grab_animation then pcall(function() System.__properties.__grab_animation:Stop() end) end
 end)
@@ -1012,6 +1111,7 @@ end)
 safeConnect(function()
     return ReplicatedStorage.Remotes.ParrySuccess.OnClientEvent
 end, function()
+    System.__properties.__parried = false
     local char = LocalPlayer.Character
     local aliveFolder = getAliveFolder()
     if not char or not aliveFolder or char.Parent ~= aliveFolder then return end
@@ -1111,59 +1211,52 @@ function System.triggerbot.enable(enabled)
     end  
 end  
   
-System.manual_spam = {}  
-local manualSpamThread=nil  
-local macroSpamActive=false  
-local macroFrameFireCount=0; local macroFrameTime=0; local macroRealCPS=0; local macroAnimFix=true  
-  
-function System.manual_spam.start()  
-    System.manual_spam.stop()  
-    System.__properties.__manual_spam_enabled=true; macroSpamActive=true  
-    local parry_keypress=System.parry.keypress; local parry_execute=System.parry.execute  
-    local play_animation=System.animation.play_grab_parry; local threshold=0.015  
-    manualSpamThread=coroutine.create(function()  
-        local last_spam=0  
-        while System.__properties.__manual_spam_enabled do  
-            local now=os.clock()  
-            if now-last_spam >= threshold then  
-                last_spam=now  
-                if getgenv().ManualSpamMode=="Keypress" then parry_keypress()  
-                else parry_execute(); if getgenv().ManualSpamAnimationFix then play_animation() end end  
-            end  
-            coroutine.yield()  
-        end  
-    end)  
-    task.spawn(function()  
-        while System.__properties.__manual_spam_enabled and manualSpamThread  
-              and coroutine.status(manualSpamThread) ~= "dead" do  
-            coroutine.resume(manualSpamThread); task.wait()  
-        end  
-    end)  
-end  
-  
-function System.manual_spam.stop()  
-    System.__properties.__manual_spam_enabled=false; macroSpamActive=false; manualSpamThread=nil  
-end  
-  
-RunService.Heartbeat:Connect(function(dt)  
-    macroFrameTime=macroFrameTime+dt  
-    if macroFrameTime >= 0.1 then  
-        if macroSpamActive then macroRealCPS=math.floor(macroFrameFireCount/macroFrameTime) end  
-        macroFrameFireCount=0; macroFrameTime=0  
-    end  
-    if macroSpamActive then
-        pcall(function()
-            if _capturedRemote and _tokenFound then
-                fireParryRemote(System.curve.get_cframe())
-            else
-                sendParryKeypress()
-            end
-            macroFrameFireCount = macroFrameFireCount + 1
-        end)
-        if macroAnimFix then System.animation.play_grab_parry() end  
-    end  
-end)  
-  
+System.manual_spam = {}
+local macroSpamActive = false
+local macroFrameFireCount = 0
+local macroFrameTime = 0
+local macroRealCPS = 0
+local macroAnimFix = true
+local _lastManualSpamClock = 0
+
+function System.manual_spam.start()
+    System.__properties.__manual_spam_enabled = true
+    macroSpamActive = true
+end
+
+function System.manual_spam.stop()
+    System.__properties.__manual_spam_enabled = false
+    macroSpamActive = false
+end
+
+RunService.Heartbeat:Connect(function(dt)
+    macroFrameTime = macroFrameTime + dt
+    if macroFrameTime >= 0.1 then
+        if macroSpamActive then
+            macroRealCPS = math.floor(macroFrameFireCount / macroFrameTime)
+        end
+        macroFrameFireCount = 0
+        macroFrameTime = 0
+    end
+    if not macroSpamActive then return end
+    local now = os.clock()
+    if (now - _lastManualSpamClock) < 0.045 then return end
+    _lastManualSpamClock = now
+
+    local ok = false
+    if getgenv().ManualSpamMode == "Remote" and _capturedRemote and _tokenFound then
+        ok = System.parry.execute(0.04)
+        if ok and macroAnimFix and getgenv().ManualSpamAnimationFix then
+            System.animation.play_grab_parry()
+        end
+    else
+        ok = System.parry.keypress(0.04)
+    end
+    if ok then
+        macroFrameFireCount = macroFrameFireCount + 1
+    end
+end)
+
 System.auto_spam = {}  
   
 function System.auto_spam:get_entity_properties()  
@@ -1234,9 +1327,9 @@ function System.auto_spam.start()
         if ball_target == LocalPlayer.Name and target_distance > 30 and distance > 30 then return end  
         if distance <= spam_accuracy and System.__properties.__parries > System.__properties.__spam_threshold then  
             if getgenv().AutoSpamMode == "Keypress" then
-                System.parry.keypress()
+                System.parry.keypress(0.045)
             else
-                System.parry.execute()
+                System.parry.execute(0.045)
                 if getgenv().AutoSpamAnimationFix then System.animation.play_grab_parry() end
             end
         end  
@@ -1251,122 +1344,191 @@ function System.auto_spam.stop()
     end  
 end  
   
-System.autoparry = {}  
-function System.autoparry.start()  
-    if System.__properties.__connections.__autoparry then  
-        System.__properties.__connections.__autoparry:Disconnect()  
-    end  
-    System.__properties.__connections.__autoparry=RunService.PreSimulation:Connect(function()  
-        if not System.__properties.__autoparry_enabled or not LocalPlayer.Character or  
-           not LocalPlayer.Character.PrimaryPart then return end  
-        local balls=System.ball.get_all(); local one_ball=System.ball.get()  
-        local training_ball=nil  
-        if Workspace:FindFirstChild("TrainingBalls") then  
-            for _,Instance in pairs(Workspace.TrainingBalls:GetChildren()) do  
-                if Instance:GetAttribute("realBall") then training_ball=Instance; break end  
-            end  
-        end  
-        for _,ball in pairs(balls) do  
-            if System.__triggerbot.__enabled then return end  
-            if getgenv().BallVelocityAbove800 then return end  
-            if not ball then continue end  
-            local zoomies=ball:FindFirstChild('zoomies'); if not zoomies then continue end  
-            ball:GetAttributeChangedSignal('target'):Once(function() System.__properties.__parried=false end)  
-            if System.__properties.__parried then continue end  
-            local ball_target=ball:GetAttribute('target')  
-            local velocity=zoomies.VectorVelocity  
-            local distance=(LocalPlayer.Character.PrimaryPart.Position-ball.Position).Magnitude  
-            local ping=Stats.Network.ServerStatsItem['Data Ping']:GetValue()/10  
-            local ping_threshold=math.clamp(ping/10,5,17); local speed=velocity.Magnitude  
-            local capped_speed_diff=math.min(math.max(speed-9.5,0),650)  
-            local speed_divisor=(2.4+capped_speed_diff*0.002)*System.__properties.__divisor_multiplier  
-            local parry_accuracy=ping_threshold+math.max(speed/speed_divisor,9.5)  
-            local curved=System.detection.is_curved()  
-            if ball:FindFirstChild('AeroDynamicSlashVFX') then  
-                ball.AeroDynamicSlashVFX:Destroy(); System.__properties.__tornado_time=tick()  
-            end  
+local _trackedBalls = setmetatable({}, { __mode = "k" })
+local _trackedTrainingBalls = setmetatable({}, { __mode = "k" })
+local _seenTornadoVFX = setmetatable({}, { __mode = "k" })
+local _parryResetAt = 0
+local _trainingResetAt = 0
+local _autoAbilityBusy = false
+
+System.autoparry = {}
+function System.autoparry.start()
+    if System.__properties.__connections.__autoparry then
+        System.__properties.__connections.__autoparry:Disconnect()
+    end
+    System.__properties.__parried = false
+    System.__properties.__training_parried = false
+
+    System.__properties.__connections.__autoparry = RunService.PreSimulation:Connect(function()
+        if not System.__properties.__autoparry_enabled then return end
+        local char = LocalPlayer.Character
+        if not char or not char.PrimaryPart then return end
+
+        local now = os.clock()
+        if System.__properties.__parried and now >= _parryResetAt then
+            System.__properties.__parried = false
+        end
+        if System.__properties.__training_parried and now >= _trainingResetAt then
+            System.__properties.__training_parried = false
+        end
+
+        local balls = System.ball.get_all()
+        local one_ball = balls[1]
+
+        for _, ball in ipairs(balls) do
+            if System.__triggerbot.__enabled then return end
+            if getgenv().BallVelocityAbove800 then return end
+            if not ball or not ball.Parent then continue end
+
+            if not _trackedBalls[ball] then
+                _trackedBalls[ball] = true
+                ball:GetAttributeChangedSignal("target"):Connect(function()
+                    System.__properties.__parried = false
+                end)
+            end
+
+            local zoomies = ball:FindFirstChild("zoomies")
+            if not zoomies then continue end
+
+            local vfx = ball:FindFirstChild("AeroDynamicSlashVFX")
+            if vfx and not _seenTornadoVFX[vfx] then
+                _seenTornadoVFX[vfx] = true
+                System.__properties.__tornado_time = tick()
+            end
+
+            if System.__properties.__parried then continue end
+
+            local ball_target = ball:GetAttribute("target")
+            if ball_target ~= LocalPlayer.Name then continue end
+
+            local velocity = zoomies.VectorVelocity
+            local speed = velocity.Magnitude
+            if speed < 1 then continue end
+
+            local distance = (char.PrimaryPart.Position - ball.Position).Magnitude
+            local okPing, rawPing = pcall(function()
+                return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+            end)
+            local ping = ((okPing and tonumber(rawPing)) or 0) / 10
+            local ping_threshold = math.clamp(ping / 10, 5, 17)
+            local capped_speed_diff = math.min(math.max(speed - 9.5, 0), 650)
+            local speed_divisor = (2.4 + capped_speed_diff * 0.002) * System.__properties.__divisor_multiplier
+            local parry_accuracy = ping_threshold + math.max(speed / speed_divisor, 9.5)
+            local curved = System.detection.is_curved()
+
             local rt = getRuntimeFolder()
-            local tornado = rt and rt:FindFirstChild('Tornado')
+            local tornado = rt and rt:FindFirstChild("Tornado")
             if tornado then
-                if (tick()-System.__properties.__tornado_time) <
-                   (tornado:GetAttribute('TornadoTime') or 1)+0.314159 then continue end
-            end  
-            if one_ball and one_ball:GetAttribute('target')==LocalPlayer.Name and curved then continue end  
-            if ball:FindFirstChild('ComboCounter') then continue end  
-            if LocalPlayer.Character.PrimaryPart:FindFirstChild('SingularityCape') then continue end  
-            if System.__config.__detections.__infinity and System.__properties.__infinity_active then continue end  
-            if System.__config.__detections.__deathslash and System.__properties.__deathslash_active then continue end  
-            if System.__config.__detections.__timehole and System.__properties.__timehole_active then continue end  
-            if System.__config.__detections.__slashesoffury and System.__properties.__slashesoffury_active then continue end  
-            if ball_target==LocalPlayer.Name and distance <= parry_accuracy then  
-                if getgenv().AutoAbility then  
-                    local okCD, AbilityCD = pcall(function() return LocalPlayer.PlayerGui.Hotbar.Ability.UIGradient end)
-                    if not okCD then AbilityCD = nil end
-                    if AbilityCD and AbilityCD.Offset.Y==0.5 then  
-                        if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Abilities") then  
-                            local abilities=LocalPlayer.Character.Abilities  
-                            if (abilities:FindFirstChild("Raging Deflection") and abilities["Raging Deflection"].Enabled) or  
-                               (abilities:FindFirstChild("Rapture") and abilities["Rapture"].Enabled) or  
-                               (abilities:FindFirstChild("Calming Deflection") and abilities["Calming Deflection"].Enabled) or  
-                               (abilities:FindFirstChild("Aerodynamic Slash") and abilities["Aerodynamic Slash"].Enabled) or  
-                               (abilities:FindFirstChild("Fracture") and abilities["Fracture"].Enabled) or  
-                               (abilities:FindFirstChild("Death Slash") and abilities["Death Slash"].Enabled) then  
-                                System.__properties.__parried=true  
+                if (tick() - System.__properties.__tornado_time) <
+                   (tornado:GetAttribute("TornadoTime") or 1) + 0.314159 then
+                    continue
+                end
+            end
+
+            if one_ball and one_ball:GetAttribute("target") == LocalPlayer.Name and curved then continue end
+            if ball:FindFirstChild("ComboCounter") then continue end
+            if char.PrimaryPart:FindFirstChild("SingularityCape") then continue end
+            if System.__config.__detections.__infinity and System.__properties.__infinity_active then continue end
+            if System.__config.__detections.__deathslash and System.__properties.__deathslash_active then continue end
+            if System.__config.__detections.__timehole and System.__properties.__timehole_active then continue end
+            if System.__config.__detections.__slashesoffury and System.__properties.__slashesoffury_active then continue end
+
+            if distance <= parry_accuracy then
+                if getgenv().AutoAbility and not _autoAbilityBusy then
+                    local okCD, AbilityCD = pcall(function()
+                        return LocalPlayer.PlayerGui.Hotbar.Ability.UIGradient
+                    end)
+                    if okCD and AbilityCD and AbilityCD.Offset.Y == 0.5 then
+                        local abilities = char:FindFirstChild("Abilities")
+                        if abilities and (
+                            (abilities:FindFirstChild("Raging Deflection") and abilities["Raging Deflection"].Enabled) or
+                            (abilities:FindFirstChild("Rapture") and abilities["Rapture"].Enabled) or
+                            (abilities:FindFirstChild("Calming Deflection") and abilities["Calming Deflection"].Enabled) or
+                            (abilities:FindFirstChild("Aerodynamic Slash") and abilities["Aerodynamic Slash"].Enabled) or
+                            (abilities:FindFirstChild("Fracture") and abilities["Fracture"].Enabled) or
+                            (abilities:FindFirstChild("Death Slash") and abilities["Death Slash"].Enabled)
+                        ) then
+                            System.__properties.__parried = true
+                            _parryResetAt = now + 1.0
+                            _autoAbilityBusy = true
+                            task.spawn(function()
                                 pcall(function() ReplicatedStorage.Remotes.AbilityButtonPress:Fire() end)
                                 task.wait(2.432)
-                                pcall(function() ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("DeathSlashShootActivation"):FireServer(true) end)
-                                continue  
-                            end  
-                        end  
-                    end  
-                end  
-            end  
-            if ball_target==LocalPlayer.Name and distance <= parry_accuracy then  
-                if getgenv().AutoParryMode=="Keypress" then System.parry.keypress()  
-                else System.parry.execute_action() end  
-                System.__properties.__parried=true  
-            end  
-            local last_parrys=tick()  
-            repeat RunService.Stepped:Wait()  
-            until (tick()-last_parrys) >= 1 or not System.__properties.__parried  
-            System.__properties.__parried=false  
-        end  
-        if training_ball then  
-            local zoomies=training_ball:FindFirstChild('zoomies')  
-            if zoomies then  
-                training_ball:GetAttributeChangedSignal('target'):Once(function() System.__properties.__training_parried=false end)  
-                if not System.__properties.__training_parried then  
-                    local ball_target=training_ball:GetAttribute('target')  
-                    local velocity=zoomies.VectorVelocity  
-                    local distance=LocalPlayer:DistanceFromCharacter(training_ball.Position)  
-                    local speed=velocity.Magnitude  
-                    local ping=Stats.Network.ServerStatsItem['Data Ping']:GetValue()/10  
-                    local ping_threshold=math.clamp(ping/10,5,17)  
-                    local capped_speed_diff=math.min(math.max(speed-9.5,0),650)  
-                    local speed_divisor=(2.4+capped_speed_diff*0.002)*System.__properties.__divisor_multiplier  
-                    local parry_accuracy=ping_threshold+math.max(speed/speed_divisor,9.5)  
-                    if ball_target==LocalPlayer.Name and distance <= parry_accuracy then  
-                        if getgenv().AutoParryMode=="Keypress" then System.parry.keypress()  
-                        else System.parry.execute_action() end  
-                        System.__properties.__training_parried=true  
-                        local last_parrys=tick()  
-                        repeat RunService.Stepped:Wait()  
-                        until (tick()-last_parrys) >= 1 or not System.__properties.__training_parried  
-                        System.__properties.__training_parried=false  
-                    end  
-                end  
-            end  
-        end  
-    end)  
-end  
-  
-function System.autoparry.stop()  
-    if System.__properties.__connections.__autoparry then  
-        System.__properties.__connections.__autoparry:Disconnect()  
-        System.__properties.__connections.__autoparry=nil  
-    end  
-end  
-  
+                                pcall(function()
+                                    ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("DeathSlashShootActivation"):FireServer(true)
+                                end)
+                                _autoAbilityBusy = false
+                            end)
+                            continue
+                        end
+                    end
+                end
+
+                local parriedOk
+                if getgenv().AutoParryMode == "Remote" then
+                    parriedOk = System.parry.execute_action(0.085)
+                else
+                    parriedOk = System.parry.keypress(0.085)
+                end
+                if parriedOk then
+                    System.__properties.__parried = true
+                    _parryResetAt = now + 0.55
+                end
+            end
+        end
+
+        local trainingFolder = Workspace:FindFirstChild("TrainingBalls")
+        if trainingFolder and not System.__properties.__training_parried then
+            for _, training_ball in ipairs(trainingFolder:GetChildren()) do
+                if not training_ball:GetAttribute("realBall") then continue end
+                if not _trackedTrainingBalls[training_ball] then
+                    _trackedTrainingBalls[training_ball] = true
+                    training_ball:GetAttributeChangedSignal("target"):Connect(function()
+                        System.__properties.__training_parried = false
+                    end)
+                end
+                if training_ball:GetAttribute("target") ~= LocalPlayer.Name then continue end
+                local zoomies = training_ball:FindFirstChild("zoomies")
+                if not zoomies then continue end
+                local velocity = zoomies.VectorVelocity
+                local speed = velocity.Magnitude
+                if speed < 1 then continue end
+                local distance = LocalPlayer:DistanceFromCharacter(training_ball.Position)
+                local okPing, rawPing = pcall(function()
+                    return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+                end)
+                local ping = ((okPing and tonumber(rawPing)) or 0) / 10
+                local ping_threshold = math.clamp(ping / 10, 5, 17)
+                local capped_speed_diff = math.min(math.max(speed - 9.5, 0), 650)
+                local speed_divisor = (2.4 + capped_speed_diff * 0.002) * System.__properties.__divisor_multiplier
+                local parry_accuracy = ping_threshold + math.max(speed / speed_divisor, 9.5)
+                if distance <= parry_accuracy then
+                    local parriedOk
+                    if getgenv().AutoParryMode == "Remote" then
+                        parriedOk = System.parry.execute_action(0.085)
+                    else
+                        parriedOk = System.parry.keypress(0.085)
+                    end
+                    if parriedOk then
+                        System.__properties.__training_parried = true
+                        _trainingResetAt = now + 0.55
+                    end
+                    break
+                end
+            end
+        end
+    end)
+end
+
+function System.autoparry.stop()
+    System.__properties.__parried = false
+    System.__properties.__training_parried = false
+    if System.__properties.__connections.__autoparry then
+        System.__properties.__connections.__autoparry:Disconnect()
+        System.__properties.__connections.__autoparry = nil
+    end
+end
+
 local ManualSpamGui = nil  
 local ManualSpamConnections = {}  
 local TriggerGui = nil  
@@ -2377,9 +2539,9 @@ end
 local emotes_data = {}
 local selected_animation = nil
 
-getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
-getgenv().ManualSpamMode = getgenv().ManualSpamMode or "Remote"  
-getgenv().AutoSpamMode = getgenv().AutoSpamMode or "Remote"  
+getgenv().AutoParryMode = getgenv().AutoParryMode or "Keypress"
+getgenv().ManualSpamMode = getgenv().ManualSpamMode or "Keypress"
+getgenv().AutoSpamMode = getgenv().AutoSpamMode or "Keypress"
 getgenv().AutoSpamAnimationFix = getgenv().AutoSpamAnimationFix ~= false  
 getgenv().AutoSpamNotify = getgenv().AutoSpamNotify or false  
 getgenv().ManualSpamAnimationFix = true  
@@ -10971,10 +11133,18 @@ groupedToggle(combatAutoParryPanel, "Auto Parry", false, function(state)
     setStatus("Auto Parry " .. (state and "ON" or "OFF"))
     Notify("Auto Parry", state and "Enabled" or "Disabled", 2)
 end)
-groupedDropdown(combatAutoParryPanel, "Parry Mode", {"Remote", "Keypress"}, "Remote", function(value)
+groupedDropdown(combatAutoParryPanel, "Parry Mode", {"Keypress", "Remote"}, "Keypress", function(value)
     getgenv().AutoParryMode = value
-    setStatus("Parry Mode: " .. tostring(value))
-end, "Remote / Keypress")
+    getgenv().AutoSpamMode = value
+    getgenv().ManualSpamMode = value
+    if value == "Remote" then
+        enableRemoteParryMode()
+        setStatus("PARRY MODE: REMOTE (PARRY ONCE TO SYNC)")
+        Notify("Yui Hub", "Remote mode enabled — parry once manually to sync.", 3)
+    else
+        setStatus("PARRY MODE: KEYPRESS (SAFE)")
+    end
+end, "Keypress (Safe) / Remote")
 groupedSlider(combatAutoParryPanel, "Accuracy", 1, 100, 50, 1, function(value)
     System.__properties.__accuracy = value
     if type(update_divisor) == "function" then pcall(update_divisor) end
@@ -11284,7 +11454,9 @@ end)
 
 Notify("Yui Hub", "Loaded", 2)
 
--- Start background hooks, listeners, and token scan AFTER UI is visible
+_setUiStatus = setStatus
+
+-- Clean zero-hook startup: no metatable hooks, no VirtualInputManager, no getgc scans in default Keypress mode
 task.spawn(function()
     pcall(loadSwordAPI)
     pcall(function()
@@ -11293,29 +11465,11 @@ task.spawn(function()
         selected_animation = emotes_data[1]
     end)
     pcall(initGameListeners)
-    pcall(installRemoteCaptureHooks)
-
-    if scanParryToken() then
-        setStatus("TOKEN READY")
+    if getgenv().AutoParryMode == "Remote" then
+        enableRemoteParryMode()
+        setStatus("REMOTE MODE (SYNCING)")
     else
-        setStatus("READY (KEYPRESS FALLBACK)")
-        task.spawn(function()
-            while not _tokenFound do
-                task.wait(2)
-                if scanParryToken() then
-                    setStatus("TOKEN READY")
-                    break
-                end
-            end
-        end)
+        setStatus("READY (SAFE INPUT)")
     end
-
-    task.spawn(function()
-        while not _capturedRemote do
-            task.wait(1)
-        end
-        setStatus("BYPASS ACTIVE")
-        Notify("Yui Hub", "Bypass Active", 3)
-    end)
 end)
 end)()
