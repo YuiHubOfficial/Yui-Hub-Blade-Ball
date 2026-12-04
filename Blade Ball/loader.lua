@@ -398,40 +398,42 @@ local function pressOsKeyF(holdTime)
     return ok == true
 end
 
-local function sendParryInputRaw()
-    local holdTime = 0.022 + (math.random() * 0.018)
-
-    -- 1. Native client BindableEvent (works on PC & Mobile regardless of window focus, zero VirtualInputManager)
-    local bindableFired = false
-    pcall(function()
-        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-        local pbp = remotes and remotes:FindFirstChild("ParryButtonPress")
-        if pbp and pbp:IsA("BindableEvent") then
-            pbp:Fire()
-            bindableFired = true
-        end
-    end)
-    if bindableFired then return true end
-
-    -- 2. Native HUD Block/Parry button signals (fires Blade Ball's own client handler)
+local function triggerHudBlockButton(holdTime)
     local btn = getHudButton("Block")
-    if btn then
-        local d = fireGuiSignal(btn.MouseButton1Down)
-        local c = fireGuiSignal(btn.Activated) or fireGuiSignal(btn.MouseButton1Click)
-        if d then
-            task.delay(holdTime, function()
-                fireGuiSignal(btn.MouseButton1Up)
-            end)
+    if not btn then return false end
+    local d = fireGuiSignal(btn.MouseButton1Down)
+    local a = fireGuiSignal(btn.Activated)
+    local c = fireGuiSignal(btn.MouseButton1Click)
+    if d then
+        task.delay(holdTime, function()
+            fireGuiSignal(btn.MouseButton1Up)
+        end)
+    end
+    return (d or a or c) == true
+end
+
+local function sendParryInputRaw()
+    local holdTime = 0.020 + (math.random() * 0.018)
+    local isMobile = System.__properties.__is_mobile
+
+    -- Mobile: fire native Hotbar Block button signals first
+    if isMobile then
+        if triggerHudBlockButton(holdTime) then
+            return true
         end
-        if d or c then return true end
     end
 
-    -- 3. OS-level F key fallback (PC)
+    -- PC: fire real OS F-key press first (triggers Blade Ball's exact UserInputService / ContextActionService bind)
     if pressOsKeyF(holdTime) then
         return true
     end
 
-    -- 4. Mouse click fallback
+    -- Fallback: native Hotbar Block button signals
+    if triggerHudBlockButton(holdTime) then
+        return true
+    end
+
+    -- Last fallback: OS mouse1 click
     if type(mouse1press) == "function" and type(mouse1release) == "function" then
         local ok = pcall(function()
             mouse1press()
@@ -510,31 +512,51 @@ local function _isSuspiciousRemote(remote)
     return false
 end
 
+local _capturedCFrameIdx = 5
+local _capturedEventIdx = 6
+local _capturedAimIdx = 7
+
 local function _is_valid_parry_packet(remote, args)
     if _isSuspiciousRemote(remote) then return false end
     if type(args) ~= "table" or #args < 7 then return false end
-    if typeof(args[5]) ~= "CFrame" then return false end
-    if type(args[6]) ~= "table" then return false end
-    if type(args[7]) ~= "table" and typeof(args[7]) ~= "Vector2" then return false end
-    return true
+    if typeof(args[5]) == "CFrame" and type(args[6]) == "table" then
+        return true, 5, 6, 7
+    end
+    -- Fallback scan in case packet indices shift in a game update
+    for i = 1, #args do
+        if typeof(args[i]) == "CFrame" then
+            local evIdx = (type(args[i + 1]) == "table") and (i + 1) or nil
+            local aimIdx = (type(args[i + 2]) == "table" or typeof(args[i + 2]) == "Vector2") and (i + 2) or nil
+            if evIdx and aimIdx then
+                return true, i, evIdx, aimIdx
+            end
+        end
+    end
+    return false
 end
 
 local function _recordCapturedRemote(remote, args)
     if _capturedRemote then return end
-    if _is_valid_parry_packet(remote, args) and not _reverted[remote] then
+    local okValid, cfIdx, evIdx, aimIdx = _is_valid_parry_packet(remote, args)
+    if okValid and not _reverted[remote] then
         _reverted[remote] = args
         _captured = { remote = remote, args = args }
         _capturedRemote = remote
         _capturedArgs = args
+        _capturedCFrameIdx = cfIdx or 5
+        _capturedEventIdx = evIdx or 6
+        _capturedAimIdx = aimIdx or 7
 
-        for _, sampleVal in pairs(args[6]) do
-            _capturedEventSampleType = typeof(sampleVal)
-            break
+        if type(args[_capturedEventIdx]) == "table" then
+            for _, sampleVal in pairs(args[_capturedEventIdx]) do
+                _capturedEventSampleType = typeof(sampleVal)
+                break
+            end
         end
-        _capturedAimSampleType = typeof(args[7])
+        _capturedAimSampleType = typeof(args[_capturedAimIdx])
 
         if type(_setUiStatus) == "function" then
-            pcall(_setUiStatus, _tokenFound and "REMOTE READY" or "REMOTE CAPTURED")
+            pcall(_setUiStatus, _tokenFound and "REMOTE READY" or "REMOTE SYNCED")
         end
         Notify("Yui Hub", "Remote parry synced", 2)
     end
@@ -550,12 +572,8 @@ local function scanParryToken()
         if type(gcList) ~= "table" then return false end
         for _, fn in pairs(gcList) do
             if type(fn) ~= "function" then continue end
-            if type(islclosure) == "function" then
-                local okL, isL = pcall(islclosure, fn)
-                if not okL or not isL then continue end
-            end
-            local okSrc, src = pcall(debug.info, fn, "s")
-            if not okSrc or type(src) ~= "string" or not src:find("PRY", 1, true) then
+            local okSrc, srcName = pcall(debug.info, fn, "s")
+            if not okSrc or type(srcName) ~= "string" or not srcName:find("PRY", 1, true) then
                 continue
             end
             local okUp, upvals = pcall(getUpvals, fn)
@@ -572,9 +590,9 @@ local function scanParryToken()
         return false
     end
 
-    local ok1, list1 = pcall(getgc, false)
+    local ok1, list1 = pcall(getgc, true)
     if ok1 and scanList(list1) then return true end
-    local ok2, list2 = pcall(getgc, true)
+    local ok2, list2 = pcall(getgc, false)
     if ok2 and scanList(list2) then return true end
     return false
 end
@@ -606,9 +624,10 @@ local function enableRemoteParryMode()
     local wrap = (type(newcclosure) == "function" and newcclosure) or function(fn) return fn end
     local isCaller = (type(checkcaller) == "function" and checkcaller) or function() return false end
 
-    -- 1. Hook __namecall (catches remote:FireServer(...) / remote:InvokeServer(...))
+    -- Install ONE clean observer (never double-hook __namecall + FireServer at the same time)
+    local hooked = false
     if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
-        pcall(function()
+        local ok = pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
                 if not _capturedRemote and not isCaller() then
@@ -624,43 +643,45 @@ local function enableRemoteParryMode()
                 return oldNamecall(self, ...)
             end))
         end)
+        hooked = (ok == true)
     end
 
-    -- 2. Hook direct FireServer / InvokeServer method closures (catches cached dot-calls without touching game.__index)
-    local hookFn = (type(hookfunction) == "function" and hookfunction) or (type(hookfunc) == "function" and hookfunc) or nil
-    if hookFn then
-        pcall(function()
-            local dummyRE = Instance.new("RemoteEvent")
-            local oldFire
-            oldFire = hookFn(dummyRE.FireServer, wrap(function(self, ...)
-                if not _capturedRemote and not isCaller() then
-                    local okClass, isRE = pcall(instanceIsA, self, "RemoteEvent")
-                    if okClass and isRE then
-                        pcall(_recordCapturedRemote, self, { ... })
+    if not hooked then
+        local hookFn = (type(hookfunction) == "function" and hookfunction) or (type(hookfunc) == "function" and hookfunc) or nil
+        if hookFn then
+            pcall(function()
+                local dummyRE = Instance.new("RemoteEvent")
+                local oldFire
+                oldFire = hookFn(dummyRE.FireServer, wrap(function(self, ...)
+                    if not _capturedRemote and not isCaller() then
+                        local okClass, isRE = pcall(instanceIsA, self, "RemoteEvent")
+                        if okClass and isRE then
+                            pcall(_recordCapturedRemote, self, { ... })
+                        end
                     end
-                end
-                return oldFire(self, ...)
-            end))
-            dummyRE:Destroy()
-        end)
-        pcall(function()
-            local dummyRF = Instance.new("RemoteFunction")
-            local oldInvoke
-            oldInvoke = hookFn(dummyRF.InvokeServer, wrap(function(self, ...)
-                if not _capturedRemote and not isCaller() then
-                    local okClass, isRF = pcall(instanceIsA, self, "RemoteFunction")
-                    if okClass and isRF then
-                        pcall(_recordCapturedRemote, self, { ... })
+                    return oldFire(self, ...)
+                end))
+                dummyRE:Destroy()
+            end)
+            pcall(function()
+                local dummyRF = Instance.new("RemoteFunction")
+                local oldInvoke
+                oldInvoke = hookFn(dummyRF.InvokeServer, wrap(function(self, ...)
+                    if not _capturedRemote and not isCaller() then
+                        local okClass, isRF = pcall(instanceIsA, self, "RemoteFunction")
+                        if okClass and isRF then
+                            pcall(_recordCapturedRemote, self, { ... })
+                        end
                     end
-                end
-                return oldInvoke(self, ...)
-            end))
-            dummyRF:Destroy()
-        end)
+                    return oldInvoke(self, ...)
+                end))
+                dummyRF:Destroy()
+            end)
+        end
     end
 
     task.spawn(function()
-        for _ = 1, 12 do
+        for _ = 1, 15 do
             if _tokenFound then break end
             if scanParryToken() then
                 if type(_setUiStatus) == "function" and _capturedRemote then
@@ -668,7 +689,7 @@ local function enableRemoteParryMode()
                 end
                 break
             end
-            task.wait(2)
+            task.wait(1.5)
         end
     end)
 end
@@ -737,16 +758,17 @@ local function fireParryRemote(curveCF)
     end
 
     local safeCF = (curveCF and isFiniteCFrame(curveCF)) and curveCF or cam.CFrame
-    local packet = {
-        _capturedArgs[1],
-        _capturedArgs[2],
-        tokenized,
-        _capturedArgs[4] or 0.5,
-        safeCF,
-        event_data,
-        aim_target,
-        false
-    }
+    local packet = {}
+    for i = 1, #_capturedArgs do
+        packet[i] = _capturedArgs[i]
+    end
+    packet[3] = tokenized
+    packet[_capturedCFrameIdx] = safeCF
+    packet[_capturedEventIdx] = event_data
+    packet[_capturedAimIdx] = aim_target
+    if #packet >= 8 then
+        packet[8] = false
+    end
 
     local okFire = pcall(function()
         if _capturedRemote:IsA("RemoteEvent") then
@@ -1478,6 +1500,35 @@ local _trackedTrainingBalls = setmetatable({}, { __mode = "k" })
 local _parryResetAt = 0
 local _trainingResetAt = 0
 
+local _lerpRadians = 0
+local _lastWarpingTime = 0
+
+local function isBallCurved(ball, hrp, velocity, speed, distance, pingSec, now)
+    local dirToPlayer = (hrp.Position - ball.Position).Unit
+    local dot = dirToPlayer:Dot(velocity / speed)
+    local reachTime = (distance / speed) - pingSec
+    local dotThreshold = math.clamp(0.55 - (pingSec * 0.75), -1, 0.45)
+    local speedThreshold = math.min(speed / 100, 45)
+    local ballDistThreshold = 15 - math.min(distance / 1000, 15) + speedThreshold
+
+    local radians = math.asin(math.clamp(dot, -1, 1))
+    _lerpRadians = _lerpRadians + (radians - _lerpRadians) * 0.85
+    if _lerpRadians < 0.016 then
+        _lastWarpingTime = now
+    end
+
+    if distance < (ballDistThreshold * 0.85) then
+        return false
+    end
+    if (now - _lastWarpingTime) < (reachTime / 1.4) then
+        return true
+    end
+    if (now - _lastCurvingTime) < (reachTime / 1.1) then
+        return true
+    end
+    return dot < dotThreshold
+end
+
 local function evaluateAndParryBall(ball, char, isTraining, now)
     local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
     if not hrp then return false end
@@ -1487,38 +1538,29 @@ local function evaluateAndParryBall(ball, char, isTraining, now)
     local speed = velocity.Magnitude
     if speed < 1 then return false end
 
-    local toPlayer = hrp.Position - ball.Position
-    local distance = math.max(toPlayer.Magnitude, 0.01)
-    local dirToPlayer = toPlayer / distance
-    local dot = dirToPlayer:Dot(velocity / speed)
-
+    local distance = (hrp.Position - ball.Position).Magnitude
     local pingMs = getPingMs()
-    local pingSec = math.clamp(pingMs / 1000, 0.015, 0.35)
-    local divisor = System.__properties.__divisor_multiplier or 1.1
+    local pingSec = math.clamp(pingMs / 1000, 0.01, 0.40)
 
-    -- Balanced speed + ping threshold (prevents early parries at 100-200 ms ping)
-    local pingStuds = math.clamp(pingMs * 0.06, 4, 15)
-    local speedDivisor = (2.55 + math.min(math.max(speed - 10, 0), 650) * 0.0022) * divisor
-    local parryDist = pingStuds + math.max(speed / speedDivisor, 9.5)
+    -- Proven Blade Ball speed/accuracy curve (without double-divided ping bug)
+    local pingThreshold = math.clamp(pingMs / 12, 5, 17)
+    local cappedSpeedDiff = math.min(math.max(speed - 9.5, 0), 650)
+    local speedDivisor = (2.4 + cappedSpeedDiff * 0.002) * (System.__properties.__divisor_multiplier or 1.1)
+    local parryAccuracy = pingThreshold + math.max(speed / speedDivisor, 9.5)
 
-    local relVel = velocity - hrp.AssemblyLinearVelocity
-    local closingSpeed = math.max(relVel:Dot(dirToPlayer), speed * 0.75, 1)
-    local tti = distance / closingSpeed
-    local ttiLimit = math.clamp(0.14 + (pingSec * 0.85), 0.16, 0.42)
-
-    -- Only pause if ball is still far and curving strongly away
-    if distance > math.max(26, parryDist * 1.25) and dot < 0.25 and (now - _lastCurvingTime) < 0.30 then
+    -- Skip early parry while ball is curving far away (training balls don't curve)
+    if not isTraining and isBallCurved(ball, hrp, velocity, speed, distance, pingSec, now) then
         return false
     end
 
-    if distance <= parryDist or tti <= ttiLimit then
+    if distance <= parryAccuracy then
         if not isTraining and tryUseAutoAbility(char) then
             return true
         end
         if getgenv().AutoParryMode == "Remote" then
-            return System.parry.execute_action(0.055)
+            return System.parry.execute_action(0.05)
         else
-            return System.parry.keypress(0.055)
+            return System.parry.keypress(0.05)
         end
     end
 
@@ -2310,12 +2352,18 @@ local function __initUnlockAllBackend()
                                 if not char:FindFirstChild(getgenv().swordModel) then  
                                     setSword()  
                                 end  
-                                for _, v in pairs(char:GetChildren()) do  
-                                    if (math.floor(1.5)==1) and (v:IsA("Model") and v.Name ~= getgenv().swordModel) then  
-                                        v:Destroy()  
-                                    end  
-                                    task.wait()  
-                                end  
+                                for _, v in pairs(char:GetChildren()) do
+                                    if v:IsA("Model") and v.Name ~= getgenv().swordModel then
+                                        local isSwordModel = false
+                                        pcall(function()
+                                            isSwordModel = swordInstances:GetSword(v.Name) ~= nil
+                                        end)
+                                        if isSwordModel or v.Name == LocalPlayer:GetAttribute("CurrentlyEquippedSword") then
+                                            pcall(function() v:Destroy() end)
+                                        end
+                                    end
+                                    task.wait()
+                                end
                             end  
                         end  
                     end  
@@ -8902,20 +8950,90 @@ local function __initUnlockAllBackend()
             if ((1+1)==2) and (button:IsA("TextButton")) then button.Text = text end  
         end  
   
+        local _capturedNativeEquipBtn = nil
+        local _nativeVisibilityGuards = setmetatable({}, { __mode = "k" })
+
+        local function isUtilityButtonName(name)
+            local l = tostring(name or ""):lower()
+            for _, kw in ipairs({"close", "exit", "fav", "star", "delete", "trash", "rap", "chart", "graph", "trade", "search", "sort", "gift", "info", "filter", "tab"}) do
+                if l:find(kw, 1, true) then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function getClickableGuiButton(obj)
+            if not obj then return nil end
+            if obj:IsA("GuiButton") then return obj end
+            return obj:FindFirstChildWhichIsA("GuiButton", true)
+        end
+
+        local function getButtonDisplayText(obj)
+            if not obj then return "" end
+            if obj:IsA("TextButton") or obj:IsA("TextLabel") then
+                local t = tostring(obj.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if t ~= "" then return t end
+            end
+            for _, d in ipairs(obj:GetDescendants()) do
+                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                    local t = tostring(d.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                    if t ~= "" then return t end
+                end
+            end
+            return ""
+        end
+
+        local function findInfoPanel(shop, holder)
+            if holder then
+                local direct = holder:FindFirstChild("InfoBG")
+                    or holder:FindFirstChild("Info")
+                    or holder:FindFirstChild("ItemInfo")
+                if direct then return direct end
+            end
+            local deep = shop:FindFirstChild("InfoBG", true)
+            if deep then return deep end
+            local namer = shop:FindFirstChild("Namer", true)
+            if namer and namer.Parent then return namer.Parent end
+            return nil
+        end
+
         local function getShopItemName(shop)
             local name = ""
             pcall(function()
                 local holder = shop:FindFirstChild("Holder") or shop:FindFirstChild("Holder", true)
-                local info = (holder and (holder:FindFirstChild("InfoBG") or holder:FindFirstChild("InfoBG", true)))
-                    or shop:FindFirstChild("InfoBG", true)
-                local label = info and (
-                    info:FindFirstChild("Namer")
-                    or info:FindFirstChild("ItemName")
-                    or info:FindFirstChild("Title")
-                    or info:FindFirstChild("NameLabel")
-                )
-                if label and label:IsA("TextLabel") then
-                    name = tostring(label.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                local info = findInfoPanel(shop, holder)
+                if info then
+                    for _, nm in ipairs({"Namer", "ItemName", "Title", "NameLabel"}) do
+                        local label = info:FindFirstChild(nm) or info:FindFirstChild(nm, true)
+                        if label and label:IsA("TextLabel") then
+                            local txt = tostring(label.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                            if txt ~= "" and txt ~= "Title" and txt ~= "Equip" and txt ~= "Equipped" then
+                                name = txt
+                                break
+                            end
+                        end
+                    end
+                    -- Fallback: pick the topmost prominent non-RAP/non-button TextLabel inside InfoBG
+                    if name == "" then
+                        local bestY = math.huge
+                        for _, d in ipairs(info:GetDescendants()) do
+                            if d:IsA("TextLabel") and d.Visible and not d:FindFirstAncestorWhichIsA("GuiButton") then
+                                local txt = tostring(d.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                                if txt ~= "" and #txt <= 40
+                                    and not txt:find("RAP", 1, true)
+                                    and not txt:find("Exist", 1, true)
+                                    and txt ~= "Equip" and txt ~= "Equipped"
+                                    and not txt:find("%.") then
+                                    local y = d.AbsolutePosition.Y
+                                    if y < bestY then
+                                        bestY = y
+                                        name = txt
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end)
             if name == "" or name == "Title" then
@@ -8962,32 +9080,110 @@ local function __initUnlockAllBackend()
 
         local _unlockLoopToken = 0
 
-        local function getClickableGuiButton(obj)
-            if not obj then return nil end
-            if obj:IsA("GuiButton") then return obj end
-            return obj:FindFirstChildWhichIsA("GuiButton", true)
+        local function guardVisible(obj)
+            if not obj or not obj:IsA("GuiObject") then return end
+            pcall(function() obj.Visible = true end)
+            if _nativeVisibilityGuards[obj] then return end
+            _nativeVisibilityGuards[obj] = obj:GetPropertyChangedSignal("Visible"):Connect(function()
+                if getgenv().unlockAllEnabled and obj.Parent and not obj.Visible then
+                    pcall(function() obj.Visible = true end)
+                end
+            end)
         end
 
-        local function findNativeShopActionButton(info)
-            if not info then return nil, nil end
-            for _, nm in ipairs({"BuyButton", "EquipButton", "Equip", "Buy", "ActionButton"}) do
-                local found = info:FindFirstChild(nm) or info:FindFirstChild(nm, true)
-                if found then
-                    return found, getClickableGuiButton(found)
+        local function forceAncestorChainVisible(obj, stopAt)
+            local cur = obj
+            local steps = 0
+            while cur and cur ~= stopAt and steps < 6 do
+                if cur:IsA("GuiObject") then
+                    guardVisible(cur)
                 end
+                cur = cur.Parent
+                steps = steps + 1
             end
-            for _, child in ipairs(info:GetDescendants()) do
-                if child:IsA("GuiButton") then
-                    local lname = child.Name:lower()
-                    if not lname:find("close", 1, true)
-                        and not lname:find("fav", 1, true)
-                        and not lname:find("star", 1, true)
-                        and not lname:find("delete", 1, true) then
-                        return child, child
+        end
+
+        local function discoverAndCaptureNativeEquipButton(shop, info)
+            -- 1. Scan InfoBG (and Shop) for any live button currently displaying "Equip" or "Equipped"
+            local searchRoot = info or shop
+            if searchRoot then
+                for _, d in ipairs(searchRoot:GetDescendants()) do
+                    if d:IsA("GuiButton") and not isUtilityButtonName(d.Name) then
+                        local txt = getButtonDisplayText(d):lower()
+                        if txt == "equip" or txt == "equipped" then
+                            _capturedNativeEquipBtn = d
+                            return d, d
+                        end
                     end
                 end
             end
+
+            -- 2. Reuse previously captured native Equip button if still alive inside Shop
+            if _capturedNativeEquipBtn and _capturedNativeEquipBtn.Parent and _capturedNativeEquipBtn:IsDescendantOf(shop) then
+                return _capturedNativeEquipBtn, _capturedNativeEquipBtn
+            end
+
+            if not info then return nil, nil end
+
+            -- 3. Prefer EquipButton / Equip BEFORE BuyButton / Buy (Limiteds hide BuyButton or use EquipButton)
+            for _, nm in ipairs({"EquipButton", "Equip", "ActionButton", "BuyButton", "Buy", "UseButton"}) do
+                local found = info:FindFirstChild(nm) or info:FindFirstChild(nm, true)
+                if found and found:IsA("GuiObject") and not isUtilityButtonName(found.Name) then
+                    local clickable = getClickableGuiButton(found)
+                    if clickable or found:IsA("GuiObject") then
+                        return found, clickable or found
+                    end
+                end
+            end
+
+            -- 4. Fallback: pick largest non-utility GuiButton inside InfoBG
+            local bestBtn = nil
+            local bestArea = -1
+            for _, d in ipairs(info:GetDescendants()) do
+                if d:IsA("GuiButton") and not isUtilityButtonName(d.Name) then
+                    local area = (d.AbsoluteSize.X * d.AbsoluteSize.Y)
+                    if area > bestArea then
+                        bestArea = area
+                        bestBtn = d
+                    end
+                end
+            end
+            if bestBtn then
+                return bestBtn, bestBtn
+            end
             return nil, nil
+        end
+
+        local function hookShopCard(card)
+            if not card or not card:IsA("GuiObject") or card:IsA("UIComponent") then return end
+            if card:FindFirstChild("AzureStandaloneItemHook") then return end
+
+            local tag = Instance.new("BoolValue")
+            tag.Name = "AzureStandaloneItemHook"
+            tag.Parent = card
+
+            local itemName = card.Name
+            local title = card:FindFirstChild("Title", true)
+                or card:FindFirstChild("ItemName", true)
+                or card:FindFirstChild("Name", true)
+            if title and title:IsA("TextLabel") and title.Text ~= "" then
+                itemName = title.Text
+            end
+
+            local function pickCard()
+                getgenv()._azCurrentInfoItem = itemName
+            end
+            card.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1
+                    or input.UserInputType == Enum.UserInputType.Touch then
+                    pickCard()
+                end
+            end)
+            local cardBtn = getClickableGuiButton(card)
+            if cardBtn then
+                pcall(function() cardBtn.Activated:Connect(pickCard) end)
+                pcall(function() cardBtn.MouseButton1Click:Connect(pickCard) end)
+            end
         end
 
         local function unlockShopCards(shop)
@@ -9022,6 +9218,22 @@ local function __initUnlockAllBackend()
                                     end
 
                                     local owned = page:FindFirstChild("Owned", true)
+                                    local unowned = page:FindFirstChild("Unowned", true)
+
+                                    -- Move any unowned cards into Owned and hook them
+                                    if unowned then
+                                        for _, card in ipairs(unowned:GetChildren()) do
+                                            if card:IsA("GuiObject") and not card:IsA("UIComponent") then
+                                                card.LayoutOrder = 0
+                                                if owned and owned:IsA("GuiObject") then
+                                                    pcall(function() card.Parent = owned end)
+                                                end
+                                                hookShopCard(card)
+                                            end
+                                        end
+                                    end
+
+                                    -- Hide lock icons and hook every card
                                     for _, child in ipairs(page:GetDescendants()) do
                                         local cname = child.Name:lower()
                                         if (cname == "lock" or cname == "locked") and child:IsA("GuiObject") then
@@ -9032,52 +9244,30 @@ local function __initUnlockAllBackend()
                                                 if card.Parent and card.Parent.Name == "Unowned" and owned and owned:IsA("GuiObject") then
                                                     pcall(function() card.Parent = owned end)
                                                 end
-
-                                                if not card:FindFirstChild("AzureStandaloneItemHook") then
-                                                    local tag = Instance.new("BoolValue")
-                                                    tag.Name = "AzureStandaloneItemHook"
-                                                    tag.Parent = card
-
-                                                    local itemName = card.Name
-                                                    local title = card:FindFirstChild("Title", true)
-                                                        or card:FindFirstChild("ItemName", true)
-                                                        or card:FindFirstChild("Name", true)
-                                                    if title and title:IsA("TextLabel") and title.Text ~= "" then
-                                                        itemName = title.Text
-                                                    end
-
-                                                    local function pickCard()
-                                                        getgenv()._azCurrentInfoItem = itemName
-                                                    end
-                                                    card.InputEnded:Connect(function(input)
-                                                        if input.UserInputType == Enum.UserInputType.MouseButton1
-                                                            or input.UserInputType == Enum.UserInputType.Touch then
-                                                            pickCard()
-                                                        end
-                                                    end)
-                                                    local cardBtn = getClickableGuiButton(card)
-                                                    if cardBtn then
-                                                        pcall(function() cardBtn.Activated:Connect(pickCard) end)
-                                                        pcall(function() cardBtn.MouseButton1Click:Connect(pickCard) end)
-                                                    end
-                                                end
+                                                hookShopCard(card)
                                             end
+                                        end
+                                    end
+
+                                    if owned then
+                                        for _, card in ipairs(owned:GetChildren()) do
+                                            hookShopCard(card)
                                         end
                                     end
                                 end
                             end
                         end
 
-                        local info = holder and (holder:FindFirstChild("InfoBG") or holder:FindFirstChild("InfoBG", true))
-                        local buttonContainer, clickBtn = findNativeShopActionButton(info)
+                        local info = findInfoPanel(shop, holder)
+                        local buttonContainer, clickBtn = discoverAndCaptureNativeEquipButton(shop, info)
                         if buttonContainer then
-                            if buttonContainer:IsA("GuiObject") then
-                                buttonContainer.Visible = true
-                            end
+                            -- Force button AND every parent Frame up to InfoBG visible + guarded against re-hiding!
+                            forceAncestorChainVisible(buttonContainer, info or shop)
                             local targetBtn = clickBtn or buttonContainer
-                            if targetBtn:IsA("GuiObject") then
-                                targetBtn.Visible = true
+                            if targetBtn ~= buttonContainer then
+                                forceAncestorChainVisible(targetBtn, info or shop)
                             end
+                            pcall(function() targetBtn.Active = true end)
 
                             if not targetBtn:FindFirstChild("AzureStandaloneEquipHook") then
                                 local tag = Instance.new("BoolValue")
@@ -9103,19 +9293,13 @@ local function __initUnlockAllBackend()
                                 end
                             end
 
-                            local currentText = ""
-                            if targetBtn:IsA("TextButton") then
-                                currentText = targetBtn.Text
-                            else
-                                local lbl = buttonContainer:FindFirstChildWhichIsA("TextLabel", true)
-                                if lbl then currentText = lbl.Text end
-                            end
+                            local currentText = getButtonDisplayText(buttonContainer)
                             if currentText ~= "Equipped" then
                                 setShopButtonText(buttonContainer, "Equip")
                             end
                         end
                     end)
-                    task.wait(0.15)
+                    task.wait(0.12)
                 end
             end)
         end
@@ -10623,3 +10807,4 @@ task.spawn(function()
     end
 end)
 end)()
+
