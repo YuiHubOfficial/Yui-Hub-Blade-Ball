@@ -1,5 +1,5 @@
 -- Yui Hub (Blade Ball)
--- Fixed execution build: Spotify, Base64, and embedded assets removed; all Combat, Visual, Misc, and Unlock All features preserved.
+-- Clean standalone build: zero Spotify, zero Base64/embedded assets, zero external brand dependencies.
 
 local cloneref = (type(cloneref) == "function" and cloneref) or function(obj) return obj end
 local getgenv = (type(getgenv) == "function" and getgenv) or function() return _G end
@@ -13,6 +13,11 @@ local Stats             = cloneref(game:GetService("Stats"))
 local Debris            = cloneref(game:GetService("Debris"))
 local HttpService       = cloneref(game:GetService("HttpService"))
 local Workspace         = cloneref(game:GetService("Workspace"))
+
+local VirtualInputManager = nil
+pcall(function()
+    VirtualInputManager = cloneref(game:GetService("VirtualInputManager"))
+end)
 
 local CoreGui = nil
 pcall(function()
@@ -30,16 +35,56 @@ pcall(function()
     Mouse = LocalPlayer:GetMouse()
 end)
 
-local function getSafeGuiParent()
+local function getGuiContainers()
+    local list = {}
     if type(gethui) == "function" then
         local ok, hui = pcall(gethui)
-        if ok and hui then return hui end
+        if ok and hui then table.insert(list, hui) end
     end
     if CoreGui then
-        local ok = pcall(function() return CoreGui.Name end)
-        if ok then return CoreGui end
+        table.insert(list, CoreGui)
     end
-    return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if pg then
+        table.insert(list, pg)
+    end
+    return list
+end
+
+local function parentScreenGui(gui)
+    for _, container in ipairs(getGuiContainers()) do
+        local ok = pcall(function()
+            gui.Parent = container
+        end)
+        if ok and gui.Parent == container then
+            return container
+        end
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    if pg then
+        pcall(function() gui.Parent = pg end)
+        return pg
+    end
+    return nil
+end
+
+local function findExistingGui(name)
+    for _, container in ipairs(getGuiContainers()) do
+        local ok, found = pcall(function() return container:FindFirstChild(name) end)
+        if ok and found then
+            return found
+        end
+    end
+    return nil
+end
+
+local function destroyExistingGui(name)
+    for _, container in ipairs(getGuiContainers()) do
+        pcall(function()
+            local found = container:FindFirstChild(name)
+            if found then found:Destroy() end
+        end)
+    end
 end
 
 local Alive   = Workspace:FindFirstChild("Alive")
@@ -84,6 +129,28 @@ local function safeConnect(getter, callback)
     return nil
 end
 
+local function sendParryKeypress()
+    if VirtualInputManager then
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+            task.defer(function()
+                pcall(function()
+                    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+                end)
+            end)
+        end)
+        return true
+    end
+    if type(keypress) == "function" and type(keyrelease) == "function" then
+        pcall(function()
+            keypress(0x46)
+            task.defer(function() pcall(keyrelease, 0x46) end)
+        end)
+        return true
+    end
+    return false
+end
+
 local function detectMobile()  
     local touch = UserInputService.TouchEnabled  
     local mouse = UserInputService.MouseEnabled  
@@ -97,18 +164,15 @@ local function Notify(title, content, duration)
     duration = duration or 2  
     task.spawn(function()  
         pcall(function()  
-            local parent = getSafeGuiParent()
-            if not parent then return end  
-  
-            local gui = parent:FindFirstChild("VIREX_Notifications")  
-            if not gui then  
-                gui = Instance.new("ScreenGui")  
-                gui.Name = "VIREX_Notifications"  
-                gui.ResetOnSpawn = false  
-                gui.IgnoreGuiInset = true  
-                gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling  
-                gui.Parent = parent  
-            end  
+            local gui = findExistingGui("YuiHub_Notifications")
+            if not gui then
+                gui = Instance.new("ScreenGui")
+                gui.Name = "YuiHub_Notifications"
+                gui.ResetOnSpawn = false
+                gui.IgnoreGuiInset = true
+                gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+                if not parentScreenGui(gui) then return end
+            end
   
             local holder = gui:FindFirstChild("Holder")  
             if not holder then  
@@ -267,8 +331,13 @@ task.spawn(function()
 end)  
   
 
-local _token
+local _token = nil
 local _tokenFound = false
+local _reverted = {}
+local _captured = nil
+local _capturedRemote = nil
+local _capturedArgs = nil
+local _hooksInstalled = false
 
 local function scanParryToken()
     if _tokenFound then return true end
@@ -276,46 +345,43 @@ local function scanParryToken()
     local getUpvals = (debug and debug.getupvalues) or getupvalues
     if type(getUpvals) ~= "function" then return false end
 
-    local okGc, gcList = pcall(getgc, true)
-    if not okGc or type(gcList) ~= "table" then return false end
+    local function scanList(gcList)
+        if type(gcList) ~= "table" then return false end
+        for _, fn in pairs(gcList) do
+            if type(fn) ~= "function" then continue end
+            if type(islclosure) == "function" then
+                local okL, isL = pcall(islclosure, fn)
+                if not okL or not isL then continue end
+            end
 
-    for _, fn in ipairs(gcList) do
-        if type(fn) ~= "function" then continue end
-        if type(islclosure) == "function" then
-            local okL, isL = pcall(islclosure, fn)
-            if not okL or not isL then continue end
-        end
+            local okSrc, src = pcall(debug.info, fn, "s")
+            if not okSrc or type(src) ~= "string" or not src:find("PRY", 1, true) then
+                continue
+            end
 
-        local okSrc, src = pcall(debug.info, fn, "s")
-        if not okSrc or type(src) ~= "string" or not src:find("PRY", 1, true) then
-            continue
-        end
-
-        local okUp, upvals = pcall(getUpvals, fn)
-        if okUp and type(upvals) == "table" then
-            for _, value in pairs(upvals) do
-                if type(value) == "function" then
-                    _token = value
-                    _tokenFound = true
-                    return true
+            local okUp, upvals = pcall(getUpvals, fn)
+            if okUp and type(upvals) == "table" then
+                for _, value in pairs(upvals) do
+                    if type(value) == "function" then
+                        _token = value
+                        _tokenFound = true
+                        return true
+                    end
                 end
             end
         end
+        return false
+    end
+
+    local okGc, gcList = pcall(getgc, true)
+    if okGc and scanList(gcList) then
+        return true
+    end
+    local okGc2, gcList2 = pcall(getgc, false)
+    if okGc2 and scanList(gcList2) then
+        return true
     end
     return false
-end
-
-if not scanParryToken() then
-    Notify("Yui Hub", "Parry token not ready yet; scanning in background.", 4)
-    task.spawn(function()
-        while not _tokenFound do
-            task.wait(2)
-            if scanParryToken() then
-                Notify("Yui Hub", "Parry token captured.", 3)
-                break
-            end
-        end
-    end)
 end
 
 local function _tokenize(_remote_uid)
@@ -336,14 +402,8 @@ local function _tokenize(_remote_uid)
     return table.concat(characters)
 end
 
-local _reverted = {}
-local _captured = nil
-local _capturedRemote = nil
-local _capturedArgs = nil
-
 local function _is_valid(args)
-    if type(args) ~= "table" or #args < 8 then return false end
-    return true
+    return type(args) == "table" and #args >= 8
 end
 
 local function _recordCapturedRemote(remote, args)
@@ -355,65 +415,91 @@ local function _recordCapturedRemote(remote, args)
     end
 end
 
-do
+local function installRemoteCaptureHooks()
+    if _hooksInstalled then return end
+    _hooksInstalled = true
+
+    local instanceIsA = game.IsA
     local wrap = (type(newcclosure) == "function" and newcclosure) or function(fn) return fn end
     local isCaller = (type(checkcaller) == "function" and checkcaller) or function() return false end
 
+    -- Safe __namecall hook via hookmetamethod (never touches global game.__index)
+    local namecallHooked = false
     if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
-        pcall(function()
+        local ok = pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
                 if not isCaller() then
                     local method = getnamecallmethod()
                     if method == "FireServer" or method == "InvokeServer" then
                         local expectedClass = (method == "FireServer") and "RemoteEvent" or "RemoteFunction"
-                        local okClass, isRemote = pcall(game.IsA, self, expectedClass)
+                        local okClass, isRemote = pcall(instanceIsA, self, expectedClass)
                         if okClass and isRemote then
-                            _recordCapturedRemote(self, { ... })
+                            pcall(_recordCapturedRemote, self, { ... })
                         end
                     end
                 end
                 return oldNamecall(self, ...)
             end))
         end)
+        namecallHooked = ok == true
     end
 
-    if type(getrawmetatable) == "function" and type(setreadonly) == "function" then
+    -- Direct RemoteEvent.FireServer / RemoteFunction.InvokeServer hook via hookfunction
+    local hookFn = (type(hookfunction) == "function" and hookfunction) or (type(hookfunc) == "function" and hookfunc) or nil
+    if hookFn then
+        pcall(function()
+            local dummyRE = Instance.new("RemoteEvent")
+            local oldFire
+            oldFire = hookFn(dummyRE.FireServer, wrap(function(self, ...)
+                if not isCaller() then
+                    local okClass, isRE = pcall(instanceIsA, self, "RemoteEvent")
+                    if okClass and isRE then
+                        pcall(_recordCapturedRemote, self, { ... })
+                    end
+                end
+                return oldFire(self, ...)
+            end))
+            dummyRE:Destroy()
+        end)
+        pcall(function()
+            local dummyRF = Instance.new("RemoteFunction")
+            local oldInvoke
+            oldInvoke = hookFn(dummyRF.InvokeServer, wrap(function(self, ...)
+                if not isCaller() then
+                    local okClass, isRF = pcall(instanceIsA, self, "RemoteFunction")
+                    if okClass and isRF then
+                        pcall(_recordCapturedRemote, self, { ... })
+                    end
+                end
+                return oldInvoke(self, ...)
+            end))
+            dummyRF:Destroy()
+        end)
+    elseif not namecallHooked and type(getrawmetatable) == "function" and type(setreadonly) == "function" and type(getnamecallmethod) == "function" then
         pcall(function()
             local meta = getrawmetatable(game)
-            if type(meta) ~= "table" or type(meta.__index) ~= "function" then return end
+            if type(meta) ~= "table" or type(meta.__namecall) ~= "function" then return end
             setreadonly(meta, false)
-            local oldIndex = meta.__index
-            meta.__index = wrap(function(self, key)
-                if not isCaller() and (key == "FireServer" or key == "InvokeServer") then
-                    local expectedClass = (key == "FireServer") and "RemoteEvent" or "RemoteFunction"
-                    local okClass, isRemote = pcall(game.IsA, self, expectedClass)
-                    if okClass and isRemote then
-                        local originalMethod = oldIndex(self, key)
-                        if type(originalMethod) == "function" then
-                            return wrap(function(remoteSelf, ...)
-                                local args = { ... }
-                                _recordCapturedRemote(remoteSelf, args)
-                                return originalMethod(remoteSelf, unpack(args))
-                            end)
+            local oldNamecall = meta.__namecall
+            meta.__namecall = wrap(function(self, ...)
+                if not isCaller() then
+                    local method = getnamecallmethod()
+                    if method == "FireServer" or method == "InvokeServer" then
+                        local expectedClass = (method == "FireServer") and "RemoteEvent" or "RemoteFunction"
+                        local okClass, isRemote = pcall(instanceIsA, self, expectedClass)
+                        if okClass and isRemote then
+                            pcall(_recordCapturedRemote, self, { ... })
                         end
                     end
                 end
-                return oldIndex(self, key)
+                return oldNamecall(self, ...)
             end)
             setreadonly(meta, true)
         end)
     end
 end
 
-task.spawn(function()
-    while not _capturedRemote do
-        task.wait(1)
-    end
-    Notify("Yui Hub", "Anti-cheat Bypassed", 3)
-end)
-
-  
 local function fireParryRemote(curveCF)  
     if not _capturedRemote or not _capturedArgs then  
         return false  
@@ -472,10 +558,16 @@ end
 System.animation = {}  
   
 local SwordAPI = nil
-pcall(function()
-    local sh = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 5)
-    if sh then SwordAPI = sh:FindFirstChild("SwordAPI") or sh:WaitForChild("SwordAPI", 5) end
-end)
+local function loadSwordAPI()
+    if SwordAPI and SwordAPI.Parent then return SwordAPI end
+    pcall(function()
+        local sh = ReplicatedStorage:FindFirstChild("Shared")
+        if sh then
+            SwordAPI = sh:FindFirstChild("SwordAPI")
+        end
+    end)
+    return SwordAPI
+end
 local LastPlayedd = 0  
 local Sword_CP = false  
 local Sword_Spped = 1  
@@ -483,8 +575,9 @@ local Grab_Parry = nil
 local AnimFix_Cache = {}  
   
 local function GetParryAnimation(swordName)
-    if not SwordAPI or not SwordAPI:FindFirstChild("Collection") then return nil end
-    local defaultCol = SwordAPI.Collection:FindFirstChild("Default")
+    local api = loadSwordAPI()
+    if not api or not api:FindFirstChild("Collection") then return nil end
+    local defaultCol = api.Collection:FindFirstChild("Default")
     if not swordName or swordName == "" then
         return defaultCol and defaultCol:FindFirstChild("GrabParry") or nil
     end
@@ -496,7 +589,7 @@ local function GetParryAnimation(swordName)
         AnimFix_Cache[swordName] = (defaultCol and defaultCol:FindFirstChild("GrabParry") or nil)  
         return AnimFix_Cache[swordName]  
     end  
-    for _, obj in pairs(SwordAPI.Collection:GetChildren()) do  
+    for _, obj in pairs(api.Collection:GetChildren()) do  
         if obj.Name == swordData.AnimationType then  
             local anim = obj:FindFirstChild("GrabParry") or obj:FindFirstChild("Grab")  
             if anim then  
@@ -559,23 +652,6 @@ function System.animation.play_grab_parry()
     Grab_Parry = animator:LoadAnimation(animation)  
     GrabParryPlay(Grab_Parry)  
 end  
-  
-pcall(function()  
-    ReplicatedStorage.Remotes.ParrySuccessAll.OnClientEvent:Connect(function()  
-        Sword_CP = true  
-        local char = LocalPlayer.Character  
-        if not char then return end  
-        local humanoid = char:FindFirstChildOfClass("Humanoid")  
-        if not humanoid then return end  
-        local animator = humanoid:FindFirstChildOfClass("Animator")
-        if not animator then return end
-        for _, track in pairs(animator:GetPlayingAnimationTracks()) do
-            if track.Name == "GrabParry" or track.Name == "Grab" then  
-                GrabParryStop(track)  
-            end  
-        end  
-    end)  
-end)  
   
 System.ball = {}  
 function System.ball.get()  
@@ -689,27 +765,43 @@ function System.curve.get_cframe()
     return cf  
 end  
   
-System.parry = {}  
-function System.parry.execute()  
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    fireParryRemote(System.curve.get_cframe())  
-    if System.__properties.__parries > 10000 then return end  
-    System.__properties.__parries=System.__properties.__parries+1  
-    task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
-end  
-  
-function System.parry.keypress()  
-    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end  
-    fireParryRemote(System.curve.get_cframe())  
-    if System.__properties.__parries > 10000 then return end  
-    System.__properties.__parries=System.__properties.__parries+1  
-    task.delay(0.5,function() if System.__properties.__parries > 0 then System.__properties.__parries=System.__properties.__parries-1 end end)  
-end  
-  
-function System.parry.execute_action()  
-    System.animation.play_grab_parry(); System.parry.execute()  
-end  
-  
+System.parry = {}
+function System.parry.execute()
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end
+    local fired = false
+    if _capturedRemote and _capturedArgs and _tokenFound then
+        fired = fireParryRemote(System.curve.get_cframe())
+    end
+    if not fired then
+        sendParryKeypress()
+    end
+    if System.__properties.__parries > 10000 then return end
+    System.__properties.__parries = System.__properties.__parries + 1
+    task.delay(0.5, function()
+        if System.__properties.__parries > 0 then
+            System.__properties.__parries = System.__properties.__parries - 1
+        end
+    end)
+end
+
+function System.parry.keypress()
+    if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end
+    if not sendParryKeypress() then
+        fireParryRemote(System.curve.get_cframe())
+    end
+    if System.__properties.__parries > 10000 then return end
+    System.__properties.__parries = System.__properties.__parries + 1
+    task.delay(0.5, function()
+        if System.__properties.__parries > 0 then
+            System.__properties.__parries = System.__properties.__parries - 1
+        end
+    end)
+end
+
+function System.parry.execute_action()
+    System.animation.play_grab_parry()
+    System.parry.execute()
+end
 local function linear_predict(a,b,t) return a+(b-a)*t end  
   
 System.detection = {  
@@ -741,6 +833,31 @@ function System.detection.is_curved()
 end  
   
 
+
+local maxParryCount = 36
+local parryDelay = 0.05
+local _listenersBound = false
+
+local function initGameListeners()
+    if _listenersBound then return end
+    _listenersBound = true
+
+    safeConnect(function()
+        return ReplicatedStorage.Remotes.ParrySuccessAll.OnClientEvent
+    end, function()
+        Sword_CP = true
+        local char = LocalPlayer.Character
+        if not char then return end
+        local humanoid = char:FindFirstChildOfClass("Humanoid")
+        if not humanoid then return end
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if not animator then return end
+        for _, track in pairs(animator:GetPlayingAnimationTracks()) do
+            if track.Name == "GrabParry" or track.Name == "Grab" then
+                GrabParryStop(track)
+            end
+        end
+    end)
 safeConnect(function()
     return ReplicatedStorage.Remotes.DeathBall.OnClientEvent
 end, function(c, d)
@@ -771,8 +888,6 @@ end, function()
     System.__properties.__timehole_active = false
 end)
 
-local maxParryCount = 36
-local parryDelay = 0.05
 
 safeConnect(function()
     local net = getSleitnickNetFolder()
@@ -929,8 +1044,8 @@ end, function(a, b)
         System.detection.__ball_properties.__curving = tick()
     end
 end)
+end
 
-  
 System.triggerbot = {}  
 local triggerbotCooldown = false  
   
@@ -1036,8 +1151,15 @@ RunService.Heartbeat:Connect(function(dt)
         if macroSpamActive then macroRealCPS=math.floor(macroFrameFireCount/macroFrameTime) end  
         macroFrameFireCount=0; macroFrameTime=0  
     end  
-    if macroSpamActive and _capturedRemote then  
-        pcall(function() fireParryRemote(System.curve.get_cframe()); macroFrameFireCount=macroFrameFireCount+1 end)  
+    if macroSpamActive then
+        pcall(function()
+            if _capturedRemote and _tokenFound then
+                fireParryRemote(System.curve.get_cframe())
+            else
+                sendParryKeypress()
+            end
+            macroFrameFireCount = macroFrameFireCount + 1
+        end)
         if macroAnimFix then System.animation.play_grab_parry() end  
     end  
 end)  
@@ -1276,7 +1398,7 @@ end
 local function stopManualKeyboardSpam()  
     if KeyboardSettings.ManualSpamMode == "Hold to Spam" and System.__properties.__manual_spam_enabled then  
         _G.manualSpamEnabled = false  
-        if _G.VIREX then _G.VIREX.manualSpamEnabled = false end  
+        if _G.YuiHub then _G.YuiHub.manualSpamEnabled = false end  
         System.manual_spam.stop()  
         macroSpamActive = false  
     end  
@@ -1285,8 +1407,8 @@ end
 local function toggleManualKeyboardSpam()  
     local state = not System.__properties.__manual_spam_enabled  
     _G.manualSpamEnabled = state  
-    _G.VIREX = _G.VIREX or {}  
-    _G.VIREX.manualSpamEnabled = state  
+    _G.YuiHub = _G.YuiHub or {}  
+    _G.YuiHub.manualSpamEnabled = state  
     System.__properties.__manual_spam_enabled = state  
     macroSpamActive = state  
     if state then  
@@ -1309,11 +1431,11 @@ local function CreateKeyboardUI()
     end  
   
     local gui = Instance.new("ScreenGui")  
-    gui.Name = "VIREX_KeyboardUI"  
+    gui.Name = "YuiHub_KeyboardUI"  
     gui.ResetOnSpawn = false  
     gui.IgnoreGuiInset = true  
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling  
-    gui.Parent = getSafeGuiParent()  
+    parentScreenGui(gui)  
     KeyboardGui = gui  
   
     local Main = Instance.new("Frame")  
@@ -1560,8 +1682,8 @@ local function CreateKeyboardUI()
             else  
                 if not System.__properties.__manual_spam_enabled then  
                     _G.manualSpamEnabled = true  
-                    _G.VIREX = _G.VIREX or {}  
-                    _G.VIREX.manualSpamEnabled = true  
+                    _G.YuiHub = _G.YuiHub or {}  
+                    _G.YuiHub.manualSpamEnabled = true  
                     System.manual_spam.start()  
                 end  
             end  
@@ -1624,19 +1746,19 @@ local function CreateSmallActionUI(kind)
     end  
   
     local gui = Instance.new("ScreenGui")  
-    gui.Name = isTrigger and "VIREX_TriggerUI" or "VIREX_SpamUI"  
+    gui.Name = isTrigger and "YuiHub_TriggerUI" or "YuiHub_SpamUI"  
     gui.ResetOnSpawn = false  
     gui.IgnoreGuiInset = true  
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling  
-    gui.Parent = getSafeGuiParent()  
+    parentScreenGui(gui)  
   
     if isTrigger then  
         TriggerGui = gui  
     else  
         ManualSpamGui = gui  
         _G.manualSpamEnabled = false  
-        _G.VIREX = _G.VIREX or {}  
-        _G.VIREX.manualSpamEnabled = false  
+        _G.YuiHub = _G.YuiHub or {}  
+        _G.YuiHub.manualSpamEnabled = false  
     end  
   
     local Main = Instance.new("Frame")  
@@ -1710,7 +1832,7 @@ local function CreateSmallActionUI(kind)
         connections.button = Button.MouseButton1Click:Connect(function()  
             local state = not _G.manualSpamEnabled  
             _G.manualSpamEnabled = state  
-            _G.VIREX.manualSpamEnabled = state  
+            _G.YuiHub.manualSpamEnabled = state  
             System.__properties.__manual_spam_enabled = state  
             macroSpamActive = state  
             if state then  
@@ -1773,11 +1895,11 @@ local function CreateCurveUI()
     end  
   
     local gui = Instance.new("ScreenGui")  
-    gui.Name = "VIREX_CurveUI"  
+    gui.Name = "YuiHub_CurveUI"  
     gui.ResetOnSpawn = false  
     gui.IgnoreGuiInset = true  
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling  
-    gui.Parent = getSafeGuiParent()  
+    parentScreenGui(gui)  
     CurveGui = gui  
   
     local Main = Instance.new("Frame")  
@@ -1989,7 +2111,7 @@ end
   
 local function DestroySpamUI()  
     _G.manualSpamEnabled = false  
-    if _G.VIREX then _G.VIREX.manualSpamEnabled = false end  
+    if _G.YuiHub then _G.YuiHub.manualSpamEnabled = false end  
     System.__properties.__manual_spam_enabled = false  
     macroSpamActive = false  
     System.manual_spam.stop()  
@@ -2252,10 +2374,8 @@ function animation_system.cleanup()
     end  
 end  
   
-animation_system.load_animations()  
-local emotes_data = animation_system.get_emotes_list()  
-local selected_animation = emotes_data[1]  
-  
+local emotes_data = {}
+local selected_animation = nil
 
 getgenv().AutoParryMode = getgenv().AutoParryMode or "Remote"  
 getgenv().ManualSpamMode = getgenv().ManualSpamMode or "Remote"  
@@ -9354,28 +9474,17 @@ getgenv().__runUnlockAll = runUnlockAll
 --========================================================--
 
 --========================================================--
--- HOTHXV3 UI SHELL
--- Backend above is kept; the original Virex menu build is replaced by this HOTHXV3 panel.
+-- YUI HUB UI SHELL
 --========================================================--
 
-local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
-local GuiParent = getSafeGuiParent()
-
-pcall(function()
-    local oldCore = GuiParent and GuiParent:FindFirstChild("YuiHub_BB")
-    if oldCore then oldCore:Destroy() end
-end)
-pcall(function()
-    local oldPlayer = PlayerGui and PlayerGui:FindFirstChild("YuiHub_BB")
-    if oldPlayer then oldPlayer:Destroy() end
-end)
+destroyExistingGui("YuiHub_BB")
 
 local Gui = Instance.new("ScreenGui")
 Gui.Name = "YuiHub_BB"
 Gui.ResetOnSpawn = false
 Gui.IgnoreGuiInset = true
 Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-Gui.Parent = GuiParent
+parentScreenGui(Gui)
 
 local function corner(parent, radius)
     local c = Instance.new("UICorner")
@@ -9407,19 +9516,19 @@ Container.Parent = Gui
 corner(Container, 28)
 
 -- Responsive UI: keep PC exactly at the original size, shrink only on mobile.
-local HOTHX_UI_IS_MOBILE = detectMobile()
-local HOTHX_UI_SCALE = Instance.new("UIScale")
-HOTHX_UI_SCALE.Name = "ResponsiveScale"
-HOTHX_UI_SCALE.Scale = 1
-HOTHX_UI_SCALE.Parent = Container
+local YUI_UI_IS_MOBILE = detectMobile()
+local YUI_UI_SCALE = Instance.new("UIScale")
+YUI_UI_SCALE.Name = "ResponsiveScale"
+YUI_UI_SCALE.Scale = 1
+YUI_UI_SCALE.Parent = Container
 
-local HOTHX_UI_VIEWPORT_CONNECTION = nil
-local function HOTHX_updateResponsiveScale()
+local YUI_UI_VIEWPORT_CONNECTION = nil
+local function YUI_updateResponsiveScale()
     local camera = workspace.CurrentCamera
     if not camera then return end
 
-    if not HOTHX_UI_IS_MOBILE then
-        HOTHX_UI_SCALE.Scale = 1
+    if not YUI_UI_IS_MOBILE then
+        YUI_UI_SCALE.Scale = 1
         return
     end
 
@@ -9428,36 +9537,36 @@ local function HOTHX_updateResponsiveScale()
     local fitY = (viewport.Y * 0.92) / 530
 
     -- Mobile stays compact, while never becoming too tiny to tap.
-    HOTHX_UI_SCALE.Scale = math.clamp(math.min(fitX, fitY, 0.78), 0.62, 0.78)
+    YUI_UI_SCALE.Scale = math.clamp(math.min(fitX, fitY, 0.78), 0.62, 0.78)
 end
 
-local function HOTHX_bindViewportScale()
-    if HOTHX_UI_VIEWPORT_CONNECTION then
-        HOTHX_UI_VIEWPORT_CONNECTION:Disconnect()
-        HOTHX_UI_VIEWPORT_CONNECTION = nil
+local function YUI_bindViewportScale()
+    if YUI_UI_VIEWPORT_CONNECTION then
+        YUI_UI_VIEWPORT_CONNECTION:Disconnect()
+        YUI_UI_VIEWPORT_CONNECTION = nil
     end
 
     local camera = workspace.CurrentCamera
     if camera then
-        HOTHX_updateResponsiveScale()
-        HOTHX_UI_VIEWPORT_CONNECTION = camera:GetPropertyChangedSignal("ViewportSize"):Connect(HOTHX_updateResponsiveScale)
+        YUI_updateResponsiveScale()
+        YUI_UI_VIEWPORT_CONNECTION = camera:GetPropertyChangedSignal("ViewportSize"):Connect(YUI_updateResponsiveScale)
     end
 end
 
-HOTHX_bindViewportScale()
+YUI_bindViewportScale()
 workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-    task.defer(HOTHX_bindViewportScale)
+    task.defer(YUI_bindViewportScale)
 end)
 
 local Border = outline(Container, Color3.fromRGB(255, 255, 255), 0.2, 2)
 local EdgeGlow = outline(Container, Color3.fromRGB(255, 255, 255), 0.82, 3)
-EdgeGlow.Name = "HOTHXV3_EdgeGlow"
+EdgeGlow.Name = "YuiHub_EdgeGlow"
 
 -- Safe animated white highlight around the existing edge.
 -- Wrapped in pcall so the UI still loads even if an executor does not support it.
 pcall(function()
     local EdgeGradient = Instance.new("UIGradient")
-    EdgeGradient.Name = "HOTHXV3_MovingEdgeLight"
+    EdgeGradient.Name = "YuiHub_MovingEdgeLight"
     EdgeGradient.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255))
     EdgeGradient.Transparency = NumberSequence.new({
         NumberSequenceKeypoint.new(0.00, 1.00),
@@ -9483,7 +9592,7 @@ end)
 
 
 local Shade = Instance.new("Frame")
-Shade.Name = "HOTHXV3_BackgroundShade"
+Shade.Name = "YuiHub_BackgroundShade"
 Shade.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
 Shade.BackgroundTransparency = 0.4
 Shade.BorderSizePixel = 0
@@ -9500,15 +9609,20 @@ Header.ZIndex = 10
 Header.Active = true
 Header.Parent = Container
 
-local BrandIcon = Instance.new("ImageLabel")
+local BrandIcon = Instance.new("TextLabel")
 BrandIcon.Name = "BrandIcon"
-BrandIcon.BackgroundTransparency = 1
-BrandIcon.Position = UDim2.new(0, 18, 0, 17)
-BrandIcon.Size = UDim2.fromOffset(22, 22)
-BrandIcon.Image = "rbxassetid://86155014390461"
-BrandIcon.ScaleType = Enum.ScaleType.Fit
+BrandIcon.BackgroundColor3 = Color3.fromRGB(245, 245, 248)
+BrandIcon.BackgroundTransparency = 0.08
+BrandIcon.BorderSizePixel = 0
+BrandIcon.Position = UDim2.new(0, 16, 0, 16)
+BrandIcon.Size = UDim2.fromOffset(24, 24)
+BrandIcon.Font = Enum.Font.GothamBold
+BrandIcon.Text = "Y"
+BrandIcon.TextColor3 = Color3.fromRGB(12, 13, 18)
+BrandIcon.TextSize = 14
 BrandIcon.ZIndex = 12
 BrandIcon.Parent = Header
+corner(BrandIcon, 8)
 
 local Title = Instance.new("TextLabel")
 Title.Name = "Title"
@@ -9574,15 +9688,16 @@ StatusText.TextXAlignment = Enum.TextXAlignment.Right
 StatusText.ZIndex = 12
 StatusText.Parent = Header
 
-local SearchIcon = Instance.new("ImageLabel")
-SearchIcon.BackgroundTransparency = 1
+local SearchIcon = Instance.new("Frame")
+SearchIcon.Name = "StatusDot"
 SearchIcon.AnchorPoint = Vector2.new(1, 0.5)
-SearchIcon.Position = UDim2.new(1, -14, 0, 29)
-SearchIcon.Size = UDim2.fromOffset(19, 19)
-SearchIcon.Image = "rbxassetid://119657619195563"
-SearchIcon.ImageColor3 = Color3.fromRGB(235, 235, 235)
+SearchIcon.Position = UDim2.new(1, -18, 0, 29)
+SearchIcon.Size = UDim2.fromOffset(10, 10)
+SearchIcon.BackgroundColor3 = Color3.fromRGB(245, 245, 248)
+SearchIcon.BorderSizePixel = 0
 SearchIcon.ZIndex = 12
 SearchIcon.Parent = Header
+corner(SearchIcon, 5)
 
 local Minimize = Instance.new("TextButton")
 Minimize.Name = "Minimize"
@@ -9597,7 +9712,7 @@ Minimize.Parent = Header
 
 -- Larger invisible touch target on mobile so open/close is easy to tap.
 -- PC keeps the original 28x28 button unchanged.
-if HOTHX_UI_IS_MOBILE then
+if YUI_UI_IS_MOBILE then
     Minimize.Position = UDim2.fromOffset(4, 3)
     Minimize.Size = UDim2.fromOffset(52, 52)
 end
@@ -10238,8 +10353,12 @@ do
 
     -- FPS Booster (optimized: applies once + DescendantAdded instead of full GetDescendants() every Heartbeat)
     local perfLighting = cloneref(game:GetService("Lighting"))
-    local originalFogEnd = perfLighting.FogEnd
-    local originalFogStart = perfLighting.FogStart
+    local originalFogEnd = 100000
+    local originalFogStart = 0
+    pcall(function()
+        originalFogEnd = perfLighting.FogEnd
+        originalFogStart = perfLighting.FogStart
+    end)
     local postProcessingBackup = {}
     local decalsBackup = {}
     local sceneBackup = {}
@@ -10961,7 +11080,7 @@ groupedToggle(visualFovPanel, "Player Cosmetics", false, function(state)
     setStatus("Player Cosmetics " .. (state and "ON" or "OFF"))
 end, "Apply Headless and Korblox")
 
-local function HOTHX_setControlGroupVisible(group, visible)
+local function YUI_setControlGroupVisible(group, visible)
     for _, handle in ipairs(group) do
         if handle and handle.Instance then
             handle.Instance.Visible = visible == true
@@ -10974,7 +11093,7 @@ local autoPlayControls = {}
 
 groupedToggle(visualAutoPlayPanel, "Auto Play", false, function(state)
     FeatureCtrl.setAutoPlay(state)
-    HOTHX_setControlGroupVisible(autoPlayControls, state)
+    YUI_setControlGroupVisible(autoPlayControls, state)
     setStatus("Auto Play " .. (state and "ON" or "OFF"))
 end, "Automatically plays game")
 
@@ -11026,14 +11145,14 @@ table.insert(autoPlayControls, groupedSlider(visualAutoPlayPanel, "Double Jump C
     getgenv().AutoPlayDoubleJumpPercentage = value
 end))
 
-HOTHX_setControlGroupVisible(autoPlayControls, false)
+YUI_setControlGroupVisible(autoPlayControls, false)
 
 local visualHitSoundPanel = createGroupedPanel(VisualTab.right, "Hit Sounds")
 local hitSoundControls = {}
 
 groupedToggle(visualHitSoundPanel, "Hit Sounds", false, function(state)
     FeatureCtrl.hitSoundEnabled = state
-    HOTHX_setControlGroupVisible(hitSoundControls, state)
+    YUI_setControlGroupVisible(hitSoundControls, state)
     setStatus("Hit Sounds " .. (state and "ON" or "OFF"))
 end, "Toggles hit sounds")
 
@@ -11051,7 +11170,7 @@ table.insert(hitSoundControls, groupedDropdown(
     end
 ))
 
-HOTHX_setControlGroupVisible(hitSoundControls, false)
+YUI_setControlGroupVisible(hitSoundControls, false)
 
 -- MISC
 local miscPerformancePanel = createGroupedPanel(MiscTab.left, "Performance")
@@ -11116,7 +11235,7 @@ UserInputService.InputChanged:Connect(function(input)
     end
 end)
 
--- Preserve the original HOTHXV3 open/close behavior.
+-- Panel open/close toggle behavior.
 local panelOpen = true
 local function setPanelOpen(state)
     panelOpen = state == true
@@ -11138,7 +11257,7 @@ local function setPanelOpen(state)
         SearchIcon.Visible = false
         StatusText.Visible = false
 
-        -- Minimized header: remove HOTHXV3 name and show FPS/Ping instead.
+        -- Minimized header: hide title and show live FPS/Ping.
         Title.Visible = false
         MiniStats.Visible = true
     end
@@ -11164,4 +11283,39 @@ UserInputService.InputBegan:Connect(function(input, processed)
 end)
 
 Notify("Yui Hub", "Loaded", 2)
+
+-- Start background hooks, listeners, and token scan AFTER UI is visible
+task.spawn(function()
+    pcall(loadSwordAPI)
+    pcall(function()
+        animation_system.load_animations()
+        emotes_data = animation_system.get_emotes_list()
+        selected_animation = emotes_data[1]
+    end)
+    pcall(initGameListeners)
+    pcall(installRemoteCaptureHooks)
+
+    if scanParryToken() then
+        setStatus("TOKEN READY")
+    else
+        setStatus("READY (KEYPRESS FALLBACK)")
+        task.spawn(function()
+            while not _tokenFound do
+                task.wait(2)
+                if scanParryToken() then
+                    setStatus("TOKEN READY")
+                    break
+                end
+            end
+        end)
+    end
+
+    task.spawn(function()
+        while not _capturedRemote do
+            task.wait(1)
+        end
+        setStatus("BYPASS ACTIVE")
+        Notify("Yui Hub", "Bypass Active", 3)
+    end)
+end)
 end)()
