@@ -399,30 +399,21 @@ local function pressOsKeyF(holdTime)
 end
 
 local function sendParryInputRaw()
-    local holdTime = 0.022 + (math.random() * 0.020)
-    local isMobile = System.__properties.__is_mobile
+    local holdTime = 0.022 + (math.random() * 0.018)
 
-    -- On mobile, trigger the HUD Block/Parry button directly first
-    if isMobile then
-        local btn = getHudButton("Block")
-        if btn then
-            local d = fireGuiSignal(btn.MouseButton1Down)
-            local c = fireGuiSignal(btn.Activated) or fireGuiSignal(btn.MouseButton1Click)
-            if d then
-                task.delay(holdTime, function()
-                    fireGuiSignal(btn.MouseButton1Up)
-                end)
-            end
-            if d or c then return true end
+    -- 1. Native client BindableEvent (works on PC & Mobile regardless of window focus, zero VirtualInputManager)
+    local bindableFired = false
+    pcall(function()
+        local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+        local pbp = remotes and remotes:FindFirstChild("ParryButtonPress")
+        if pbp and pbp:IsA("BindableEvent") then
+            pbp:Fire()
+            bindableFired = true
         end
-    end
+    end)
+    if bindableFired then return true end
 
-    -- On PC (or mobile fallback): OS keypress(F) with synthetic guard
-    if pressOsKeyF(holdTime) then
-        return true
-    end
-
-    -- HUD Block button fallback for PC executors without keypress
+    -- 2. Native HUD Block/Parry button signals (fires Blade Ball's own client handler)
     local btn = getHudButton("Block")
     if btn then
         local d = fireGuiSignal(btn.MouseButton1Down)
@@ -435,7 +426,12 @@ local function sendParryInputRaw()
         if d or c then return true end
     end
 
-    -- Mouse click fallback
+    -- 3. OS-level F key fallback (PC)
+    if pressOsKeyF(holdTime) then
+        return true
+    end
+
+    -- 4. Mouse click fallback
     if type(mouse1press) == "function" and type(mouse1release) == "function" then
         local ok = pcall(function()
             mouse1press()
@@ -1485,50 +1481,44 @@ local _trainingResetAt = 0
 local function evaluateAndParryBall(ball, char, isTraining, now)
     local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
     if not hrp then return false end
-
-    local ball_target = ball:GetAttribute("target")
-    if ball_target ~= LocalPlayer.Name then return false end
+    if ball:GetAttribute("target") ~= LocalPlayer.Name then return false end
 
     local velocity = getBallVelocity(ball)
     local speed = velocity.Magnitude
     if speed < 1 then return false end
 
     local toPlayer = hrp.Position - ball.Position
-    local distance = toPlayer.Magnitude
-    if distance < 0.01 then distance = 0.01 end
+    local distance = math.max(toPlayer.Magnitude, 0.01)
     local dirToPlayer = toPlayer / distance
+    local dot = dirToPlayer:Dot(velocity / speed)
 
-    -- Relative velocity accounts for player moving toward or away from the ball
+    local pingMs = getPingMs()
+    local pingSec = math.clamp(pingMs / 1000, 0.015, 0.35)
+    local divisor = System.__properties.__divisor_multiplier or 1.1
+
+    -- Balanced speed + ping threshold (prevents early parries at 100-200 ms ping)
+    local pingStuds = math.clamp(pingMs * 0.06, 4, 15)
+    local speedDivisor = (2.55 + math.min(math.max(speed - 10, 0), 650) * 0.0022) * divisor
+    local parryDist = pingStuds + math.max(speed / speedDivisor, 9.5)
+
     local relVel = velocity - hrp.AssemblyLinearVelocity
-    local closingSpeed = math.max(relVel:Dot(dirToPlayer), speed * 0.72, 1)
-    local ballDir = velocity / speed
-    local dot = dirToPlayer:Dot(ballDir)
-
-    local pingSec = math.clamp(getPingMs() / 1000, 0.015, 0.45)
-    local accFactor = math.clamp((System.__properties.__accuracy or 50) / 100, 0.01, 1)
-
-    -- Reaction lead time in seconds: higher accuracy = tighter/crisper parry; ping dynamically compensates latency
-    local reactionLead = (0.34 - accFactor * 0.16) + (pingSec * 1.18)
+    local closingSpeed = math.max(relVel:Dot(dirToPlayer), speed * 0.75, 1)
     local tti = distance / closingSpeed
-    local minDist = math.clamp(10 + (pingSec * 35), 10, 22)
-    local triggerDist = math.max(minDist, closingSpeed * reactionLead)
+    local ttiLimit = math.clamp(0.14 + (pingSec * 0.85), 0.16, 0.42)
 
-    -- Safe curve wait: ONLY delay if ball is still far out AND clearly curving away from player
-    local isFarAndCurvingAway = (distance > math.max(24, speed * (pingSec + 0.30)))
-        and (dot < 0.20)
-        and ((now - _lastCurvingTime) < 0.35)
-    if isFarAndCurvingAway then
+    -- Only pause if ball is still far and curving strongly away
+    if distance > math.max(26, parryDist * 1.25) and dot < 0.25 and (now - _lastCurvingTime) < 0.30 then
         return false
     end
 
-    if distance <= triggerDist or tti <= reactionLead then
+    if distance <= parryDist or tti <= ttiLimit then
         if not isTraining and tryUseAutoAbility(char) then
             return true
         end
         if getgenv().AutoParryMode == "Remote" then
-            return System.parry.execute_action(0.065)
+            return System.parry.execute_action(0.055)
         else
-            return System.parry.keypress(0.065)
+            return System.parry.keypress(0.055)
         end
     end
 
@@ -1584,7 +1574,7 @@ function System.autoparry.start()
 
             if evaluateAndParryBall(ball, char, false, now) then
                 System.__properties.__parried = true
-                _parryResetAt = now + 0.45
+                _parryResetAt = now + 0.28
             end
         end
 
@@ -1600,7 +1590,7 @@ function System.autoparry.start()
                 end
                 if evaluateAndParryBall(training_ball, char, true, now) then
                     System.__properties.__training_parried = true
-                    _trainingResetAt = now + 0.45
+                    _trainingResetAt = now + 0.28
                     break
                 end
             end
@@ -8912,202 +8902,265 @@ local function __initUnlockAllBackend()
             if ((1+1)==2) and (button:IsA("TextButton")) then button.Text = text end  
         end  
   
-        local function getShopItemName(shop)  
-            local name = ""  
-            pcall(function()  
-                local info = shop.Holder:FindFirstChild("InfoBG")  
-                local label = info and info:FindFirstChild("Namer")  
-                if label and label:IsA("TextLabel") then name = label.Text end  
-            end)  
-            if name == "" then name = getgenv()._azCurrentInfoItem or "" end  
-            return name  
-        end  
-  
-        local function getShopItemKind(name)  
-            local ok, isSword = pcall(function()  
-                local swords = require(ReplicatedStorage.Shared.ReplicatedInstances.Swords)  
-                return swords:GetSword(name) ~= nil  
-            end)  
-            return ok and isSword and "Sword" or "Explosion"  
-        end  
-  
-        local function equipShopItem(shop, button)  
-            local itemName = getShopItemName(shop)  
-            if itemName == "" or itemName == "Title" then return end  
-  
-            local kind = getShopItemKind(itemName)  
-            setShopButtonText(button, "Equipped")  
-  
-            if kind == "Explosion" then  
-                getgenv().explosionFX = itemName  
-                getgenv().explosionChanger = true  
-                if getgenv().updateExplosion then task.spawn(getgenv().updateExplosion) end  
-            else  
-                getgenv().swordModel = itemName  
-                getgenv().swordAnimations = itemName  
-                getgenv().swordFX = itemName  
-                getgenv().skinChanger = true  
-                if (math.floor(1.5)==1) and (getgenv().updateSword) then task.spawn(getgenv().updateSword) end  
-            end  
-  
-            task.spawn(function()  
-                local untilTime = os.clock() + 2.5  
-                while button.Parent and os.clock() < untilTime do  
-                    setShopButtonText(button, "Equipped")  
-                    task.wait(0.05)  
-                end  
-            end)  
-        end  
-  
-        local function unlockShopCards(shop)  
-            if getgenv()._azStandaloneUnlockLoop then return end  
-            getgenv()._azStandaloneUnlockLoop = true  
-            getgenv().skinChanger = true  
-            getgenv().explosionChanger = true  
-  
-            task.spawn(function()  
-                while (#{1}==1) and (shop.Parent) do  
-                    local holder = shop:FindFirstChild("Holder")  
-                    local pages = holder and holder:FindFirstChild("Pages")  
-  
-                    local targetPages = {}
-                    if pages then
-                        for _, child in ipairs(pages:GetChildren()) do
-                            if child:IsA("GuiObject") then
-                                local pn = child.Name:lower()
-                                if pn:find("sword", 1, true)
+        local function getShopItemName(shop)
+            local name = ""
+            pcall(function()
+                local holder = shop:FindFirstChild("Holder") or shop:FindFirstChild("Holder", true)
+                local info = (holder and (holder:FindFirstChild("InfoBG") or holder:FindFirstChild("InfoBG", true)))
+                    or shop:FindFirstChild("InfoBG", true)
+                local label = info and (
+                    info:FindFirstChild("Namer")
+                    or info:FindFirstChild("ItemName")
+                    or info:FindFirstChild("Title")
+                    or info:FindFirstChild("NameLabel")
+                )
+                if label and label:IsA("TextLabel") then
+                    name = tostring(label.Text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                end
+            end)
+            if name == "" or name == "Title" then
+                name = getgenv()._azCurrentInfoItem or ""
+            end
+            return name
+        end
+
+        local function getShopItemKind(name)
+            local ok, isSword = pcall(function()
+                local swords = require(ReplicatedStorage.Shared.ReplicatedInstances.Swords)
+                return swords:GetSword(name) ~= nil
+            end)
+            return ok and isSword and "Sword" or "Explosion"
+        end
+
+        local function equipShopItem(shop, button)
+            local itemName = getShopItemName(shop)
+            if itemName == "" or itemName == "Title" then return end
+
+            local kind = getShopItemKind(itemName)
+            setShopButtonText(button, "Equipped")
+
+            if kind == "Explosion" then
+                getgenv().explosionFX = itemName
+                getgenv().explosionChanger = true
+                if getgenv().updateExplosion then task.spawn(getgenv().updateExplosion) end
+            else
+                getgenv().swordModel = itemName
+                getgenv().swordAnimations = itemName
+                getgenv().swordFX = itemName
+                getgenv().skinChanger = true
+                if getgenv().updateSword then task.spawn(getgenv().updateSword) end
+            end
+
+            task.spawn(function()
+                local untilTime = os.clock() + 2.5
+                while button and button.Parent and os.clock() < untilTime do
+                    setShopButtonText(button, "Equipped")
+                    task.wait(0.05)
+                end
+            end)
+        end
+
+        local _unlockLoopToken = 0
+
+        local function getClickableGuiButton(obj)
+            if not obj then return nil end
+            if obj:IsA("GuiButton") then return obj end
+            return obj:FindFirstChildWhichIsA("GuiButton", true)
+        end
+
+        local function findNativeShopActionButton(info)
+            if not info then return nil, nil end
+            for _, nm in ipairs({"BuyButton", "EquipButton", "Equip", "Buy", "ActionButton"}) do
+                local found = info:FindFirstChild(nm) or info:FindFirstChild(nm, true)
+                if found then
+                    return found, getClickableGuiButton(found)
+                end
+            end
+            for _, child in ipairs(info:GetDescendants()) do
+                if child:IsA("GuiButton") then
+                    local lname = child.Name:lower()
+                    if not lname:find("close", 1, true)
+                        and not lname:find("fav", 1, true)
+                        and not lname:find("star", 1, true)
+                        and not lname:find("delete", 1, true) then
+                        return child, child
+                    end
+                end
+            end
+            return nil, nil
+        end
+
+        local function unlockShopCards(shop)
+            if not shop or not shop.Parent then return end
+            _unlockLoopToken = _unlockLoopToken + 1
+            local myToken = _unlockLoopToken
+            getgenv()._azStandaloneUnlockToken = myToken
+            getgenv().skinChanger = true
+            getgenv().explosionChanger = true
+
+            task.spawn(function()
+                while shop.Parent
+                    and getgenv().unlockAllEnabled ~= false
+                    and getgenv()._azStandaloneUnlockToken == myToken do
+                    pcall(function()
+                        local holder = shop:FindFirstChild("Holder") or shop:FindFirstChild("Holder", true)
+                        local pages = holder and (holder:FindFirstChild("Pages") or holder:FindFirstChild("Pages", true))
+
+                        if pages then
+                            for _, page in ipairs(pages:GetChildren()) do
+                                local pn = page.Name:lower()
+                                local matchPage = pn:find("sword", 1, true)
                                     or pn:find("explosion", 1, true)
                                     or pn:find("abilit", 1, true)
                                     or pn:find("gamepass", 1, true)
                                     or pn:find("pass", 1, true)
-                                    or pn:find("robux", 1, true) then
-                                    table.insert(targetPages, child)
+                                    or pn:find("robux", 1, true)
+                                if matchPage then
+                                    local header = page:FindFirstChild("HeaderTitle") or page:FindFirstChild("HeaderTitle", true)
+                                    if header and header:IsA("GuiObject") then
+                                        header.Visible = false
+                                    end
+
+                                    local owned = page:FindFirstChild("Owned", true)
+                                    for _, child in ipairs(page:GetDescendants()) do
+                                        local cname = child.Name:lower()
+                                        if (cname == "lock" or cname == "locked") and child:IsA("GuiObject") then
+                                            child.Visible = false
+                                            local card = child.Parent
+                                            if card and card:IsA("GuiObject") then
+                                                card.LayoutOrder = 0
+                                                if card.Parent and card.Parent.Name == "Unowned" and owned and owned:IsA("GuiObject") then
+                                                    pcall(function() card.Parent = owned end)
+                                                end
+
+                                                if not card:FindFirstChild("AzureStandaloneItemHook") then
+                                                    local tag = Instance.new("BoolValue")
+                                                    tag.Name = "AzureStandaloneItemHook"
+                                                    tag.Parent = card
+
+                                                    local itemName = card.Name
+                                                    local title = card:FindFirstChild("Title", true)
+                                                        or card:FindFirstChild("ItemName", true)
+                                                        or card:FindFirstChild("Name", true)
+                                                    if title and title:IsA("TextLabel") and title.Text ~= "" then
+                                                        itemName = title.Text
+                                                    end
+
+                                                    local function pickCard()
+                                                        getgenv()._azCurrentInfoItem = itemName
+                                                    end
+                                                    card.InputEnded:Connect(function(input)
+                                                        if input.UserInputType == Enum.UserInputType.MouseButton1
+                                                            or input.UserInputType == Enum.UserInputType.Touch then
+                                                            pickCard()
+                                                        end
+                                                    end)
+                                                    local cardBtn = getClickableGuiButton(card)
+                                                    if cardBtn then
+                                                        pcall(function() cardBtn.Activated:Connect(pickCard) end)
+                                                        pcall(function() cardBtn.MouseButton1Click:Connect(pickCard) end)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         end
-                    end
-                    for _, page in ipairs(targetPages) do
-                        if page then
-                            local header = page:FindFirstChild("HeaderTitle")  
-                            if header then header.Visible = false end  
-  
-                            for _, child in ipairs(page:GetDescendants()) do  
-                                if (#{1}==1) and (child.Name == "Lock" and child:IsA("GuiObject")) then  
-                                    child.Visible = false  
-                                    local card = child.Parent  
-                                    if card and card:IsA("GuiObject") then  
-                                        card.LayoutOrder = 0  
-                                        if card.Parent and card.Parent.Name == "Unowned" then  
-                                            local owned = page:FindFirstChild("Owned", true)  
-                                            if (math.floor(1.5)==1) and (owned and owned:IsA("GuiObject")) then card.Parent = owned end  
-                                        end  
-  
-                                        if not card:FindFirstChild("AzureStandaloneItemHook") then  
-                                            local tag = Instance.new("BoolValue")  
-                                            tag.Name = "AzureStandaloneItemHook"  
-                                            tag.Parent = card  
-  
-                                            local itemName = card.Name  
-                                            local title = card:FindFirstChild("Title", true)  
-                                                or card:FindFirstChild("ItemName", true)  
-                                                or card:FindFirstChild("Name", true)  
-                                            if title and title:IsA("TextLabel") then itemName = title.Text end  
-  
-                                            local function pickCard()
-                                                getgenv()._azCurrentInfoItem = itemName
-                                            end
-                                            card.InputEnded:Connect(function(input)
-                                                if input.UserInputType == Enum.UserInputType.MouseButton1
-                                                    or input.UserInputType == Enum.UserInputType.Touch then
-                                                    pickCard()
-                                                end
-                                            end)
-                                            local cardBtn = card:IsA("GuiButton") and card or card:FindFirstChildWhichIsA("GuiButton", true)
-                                            if cardBtn then
-                                                cardBtn.Activated:Connect(pickCard)
-                                                cardBtn.MouseButton1Click:Connect(pickCard)
-                                            end
-                                        end  
-                                    end  
-                                end  
-                            end  
-                        end  
-                    end  
-  
-                    local info = holder and holder:FindFirstChild("InfoBG")  
-                    local button = info and (info:FindFirstChild("BuyButton") or info:FindFirstChild("EquipButton"))  
-                    if ((1+1)==2) and (not button and info) then  
-                        for _, child in ipairs(info:GetChildren()) do  
-                            if (child:IsA("TextButton") or child:IsA("ImageButton"))  
-                                and not child.Name:lower():find("close", 1, true) then  
-                                button = child  
-                                break  
-                            end  
-                        end  
-                    end  
-  
-                    if button then  
-                        button.Visible = true  
-                        if not button:FindFirstChild("AzureStandaloneEquipHook") then
-                            local tag = Instance.new("BoolValue")
-                            tag.Name = "AzureStandaloneEquipHook"
-                            tag.Parent = button
-                            local lastEquipAt = 0
-                            local function onNativeEquip()
-                                local now = os.clock()
-                                if (now - lastEquipAt) < 0.15 then return end
-                                lastEquipAt = now
-                                equipShopItem(shop, button)
+
+                        local info = holder and (holder:FindFirstChild("InfoBG") or holder:FindFirstChild("InfoBG", true))
+                        local buttonContainer, clickBtn = findNativeShopActionButton(info)
+                        if buttonContainer then
+                            if buttonContainer:IsA("GuiObject") then
+                                buttonContainer.Visible = true
                             end
-                            button.MouseButton1Click:Connect(onNativeEquip)
-                            if button.Activated then
-                                button.Activated:Connect(onNativeEquip)
+                            local targetBtn = clickBtn or buttonContainer
+                            if targetBtn:IsA("GuiObject") then
+                                targetBtn.Visible = true
+                            end
+
+                            if not targetBtn:FindFirstChild("AzureStandaloneEquipHook") then
+                                local tag = Instance.new("BoolValue")
+                                tag.Name = "AzureStandaloneEquipHook"
+                                tag.Parent = targetBtn
+                                local lastEquipAt = 0
+                                local function onNativeEquip()
+                                    local now = os.clock()
+                                    if (now - lastEquipAt) < 0.15 then return end
+                                    lastEquipAt = now
+                                    equipShopItem(shop, buttonContainer)
+                                end
+                                if targetBtn:IsA("GuiButton") then
+                                    pcall(function() targetBtn.MouseButton1Click:Connect(onNativeEquip) end)
+                                    pcall(function() targetBtn.Activated:Connect(onNativeEquip) end)
+                                else
+                                    targetBtn.InputBegan:Connect(function(input)
+                                        if input.UserInputType == Enum.UserInputType.MouseButton1
+                                            or input.UserInputType == Enum.UserInputType.Touch then
+                                            onNativeEquip()
+                                        end
+                                    end)
+                                end
+                            end
+
+                            local currentText = ""
+                            if targetBtn:IsA("TextButton") then
+                                currentText = targetBtn.Text
+                            else
+                                local lbl = buttonContainer:FindFirstChildWhichIsA("TextLabel", true)
+                                if lbl then currentText = lbl.Text end
+                            end
+                            if currentText ~= "Equipped" then
+                                setShopButtonText(buttonContainer, "Equip")
                             end
                         end
-                        local text = button:IsA("TextButton") and button.Text or ""  
-                        if (type("")=="string") and (text ~= "Equipped") then setShopButtonText(button, "Equip") end  
-                    end  
-  
-                    task.wait(0.15)  
-                end  
-                getgenv()._azStandaloneUnlockLoop = false  
-            end)  
-        end  
-  
-        local function enableEverything(statusLabel)  
-            local shop = LocalPlayer:WaitForChild("PlayerGui"):FindFirstChild("Shop")  
-            if shop then  
-                unlockShopCards(shop)  
-            else  
-                task.spawn(function()  
-                    local found = LocalPlayer.PlayerGui:WaitForChild("Shop", bit32.bxor(31,16))  
-                    if found then unlockShopCards(found) end  
-                end)  
-            end  
-  
-            if ((1+1)==2) and (getgenv().setBladeBallEmoteUnlock) then  
-                getgenv().setBladeBallEmoteUnlock(true)  
-            else  
-                getgenv().emoteVFXEnabled = true  
-            end  
-  
-            task.spawn(function()  
-                task.wait(0.2)  
-                local names = getgenv().refreshBladeBallEmotes and getgenv().refreshBladeBallEmotes() or {}  
-                if type(names) ~= "table" then names = getgenv().emoteNames or {} end  
-                task.wait(0.3)  
-                local refreshed = getgenv().refreshBladeBallEmotes and getgenv().refreshBladeBallEmotes() or names  
-                if type(refreshed) == "table" then names = refreshed end  
-                if (0==0) and (getgenv().installBladeBallEmoteWheel) then  
-                    getgenv().installBladeBallEmoteWheel()  
-                end  
-                if statusLabel and statusLabel.Parent then  
-                    statusLabel.Text = "ACTIVE | " .. tostring(#names) .. " EMOTES"  
-                    statusLabel.TextColor3 = Color3.fromRGB((191-71), (255+0), (189-19))  
-                end  
-            end)  
-        end  
-  
+                    end)
+                    task.wait(0.15)
+                end
+            end)
+        end
+
+        local _shopWatcherBound = false
+        local function enableEverything(statusLabel)
+            local pg = LocalPlayer:WaitForChild("PlayerGui")
+            local shop = pg:FindFirstChild("Shop")
+            if shop then
+                unlockShopCards(shop)
+            end
+            if not _shopWatcherBound then
+                _shopWatcherBound = true
+                pg.ChildAdded:Connect(function(child)
+                    if child.Name == "Shop" and getgenv().unlockAllEnabled then
+                        task.delay(0.25, function()
+                            unlockShopCards(child)
+                        end)
+                    end
+                end)
+            end
+
+            if getgenv().setBladeBallEmoteUnlock then
+                pcall(getgenv().setBladeBallEmoteUnlock, true)
+            else
+                getgenv().emoteVFXEnabled = true
+            end
+
+            task.spawn(function()
+                task.wait(0.2)
+                local names = getgenv().refreshBladeBallEmotes and getgenv().refreshBladeBallEmotes() or {}
+                if type(names) ~= "table" then names = getgenv().emoteNames or {} end
+                task.wait(0.3)
+                local refreshed = getgenv().refreshBladeBallEmotes and getgenv().refreshBladeBallEmotes() or names
+                if type(refreshed) == "table" then names = refreshed end
+                if getgenv().installBladeBallEmoteWheel then
+                    pcall(getgenv().installBladeBallEmoteWheel)
+                end
+                if statusLabel and statusLabel.Parent then
+                    statusLabel.Text = "ACTIVE | " .. tostring(#names) .. " EMOTES"
+                    statusLabel.TextColor3 = Color3.fromRGB(120, 255, 170)
+                end
+            end)
+        end
+
         __unlockAllEnable = enableEverything  
     end)  
     if ok then  
